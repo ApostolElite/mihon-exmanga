@@ -7,6 +7,7 @@ import android.text.InputType
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.Toast
+import androidx.preference.CheckBoxPreference
 import androidx.preference.EditTextPreference
 import androidx.preference.Preference
 import androidx.preference.PreferenceScreen
@@ -24,7 +25,6 @@ import org.json.JSONObject
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 import java.io.IOException
-import java.net.URLDecoder
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
@@ -39,7 +39,7 @@ class ExManga : HttpSource(), ConfigurableSource {
     }
     private val enabled get() = prefs.getBoolean("ex", true)
     private val external by lazy {
-        client.newBuilder().cookieJar(CookieJar.NO_COOKIES).followRedirects(false)
+        client.newBuilder().cookieJar(CookieJar.NO_COOKIES).followRedirects(false).cache(null)
             .callTimeout(15, TimeUnit.SECONDS).build()
     }
     private val generation = AtomicLong()
@@ -67,27 +67,10 @@ class ExManga : HttpSource(), ConfigurableSource {
     override fun getMangaUrl(manga: SManga) = baseUrl + manga.url
     override fun getChapterUrl(chapter: SChapter) = baseUrl + chapter.url
 
-    private fun token() = client.cookieJar.loadForRequest("$SITE/".toHttpUrl())
-        .firstOrNull { it.name.equals("auth:token", true) || it.name.equals("auth%3Atoken", true) }
-        ?.let { URLDecoder.decode(it.value, "UTF-8") }?.takeIf { it.isNotBlank() }
-
-    private class LoginRequired : IOException("Для просмотра тайтла войдите в ReManga")
-
-    private fun re(url: String): JSONObject {
-        val u = url.toHttpUrl()
-        require(u.isHttps && u.host == "api.remanga.org")
-        val jwt = token()
-        val target = if (jwt != null && u.encodedPath.endsWith("/titles/chapters/"))
-            u.newBuilder().setQueryParameter("user_data", "1").build() else u
-        val req = Request.Builder().url(target).headers(headers)
-            .header("Accept", "application/json").header("x-client-name", "web")
-        if (jwt != null) req.header("Authorization", "Bearer $jwt")
-        return client.newCall(req.build()).execute().use {
-            if (it.code == 401) throw LoginRequired()
-            if (!it.isSuccessful) throw IOException("ReManga: HTTP ${it.code}")
-            JSONObject(it.body!!.string())
-        }
+    private val remanga by lazy {
+        ReMangaClient(client, headers) { prefs.getBoolean(RE_WEB, true) }
     }
+    private fun re(url: String) = remanga.get(url)
 
     private fun ex(url: String, login: JSONObject? = null): Any {
         if (!enabled) throw IOException("Включите ExManga в настройках источника")
@@ -165,10 +148,12 @@ class ExManga : HttpSource(), ConfigurableSource {
         fetchChapters: Boolean): SMangaUpdate = withContext(Dispatchers.IO) {
         val dir = getMangaUrl(manga).toHttpUrl().pathSegments.last()
         val url = "$API/titles/".toHttpUrl().newBuilder().addPathSegment(dir).addPathSegment("").build()
+        var loginError: LoginRequired? = null
         val data = try {
             re(url.toString())
         } catch (e: LoginRequired) {
             if (!enabled) throw e
+            loginError = e
             null
         }
         val info = if (fetchDetails && data != null) manga(data).apply { initialized = true } else manga
@@ -177,9 +162,10 @@ class ExManga : HttpSource(), ConfigurableSource {
                 reader.entries(data ?: JSONObject().put("dir", dir), prefs.getBoolean("all", false), enabled)
             } catch (e: LoginRequired) {
                 if (!enabled) throw e
+                loginError = e
                 reader.entries(JSONObject().put("dir", dir), false, true)
             }
-            if (data == null && entries.isEmpty()) throw LoginRequired()
+            if (entries.isEmpty()) loginError?.let { throw it }
             entries.map { e ->
                 SChapter.create().apply {
                     this.url = "${manga.url}/${e.id}" + if (e.external) "#exmanga" else ""
@@ -205,10 +191,11 @@ class ExManga : HttpSource(), ConfigurableSource {
                 key = k
                 title = label
                 summary = hint
-                setDefaultValue(k == "ex")
+                setDefaultValue(k == "ex" || k == RE_WEB)
                 setOnPreferenceChangeListener { _, v ->
                     prefs.edit().putBoolean(k,v as Boolean).apply()
                     if (k == "ex" && !v) signOut()
+                    if (k == RE_WEB) remanga.resetCheck()
                     true
                 }
             })
@@ -218,6 +205,20 @@ class ExManga : HttpSource(), ConfigurableSource {
         // Kuchie supplies an Application, with no Activity to host Android dialogs.
         if (ctx is Application) {
             setupKuchieLogin(screen)
+            toggle(RE_WEB, "Сеанс ReManga", "Войдите на remanga.org через глобус в источнике. Выключите для чтения в гостевом режиме.")
+            // Kuchie implements a subset of AndroidX. Returning false turns the
+            // checkbox into an action and leaves it ready for the next check.
+            screen.addPreference(CheckBoxPreference(ctx).apply {
+                key = RE_CHECK
+                title = "Проверить вход ReManga"
+                setDefaultValue(false)
+                summary = remanga.status()
+                setOnPreferenceChangeListener { _, _ ->
+                    remanga.checkLogin()
+                    summary = remanga.status()
+                    false
+                }
+            })
             return
         }
         screen.addPreference(Preference(ctx).apply {

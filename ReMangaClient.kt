@@ -1,0 +1,134 @@
+package eu.kanade.tachiyomi.extension.ru.exmanga
+
+import okhttp3.CookieJar
+import okhttp3.Headers
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONException
+import org.json.JSONObject
+import java.io.IOException
+import java.net.URLDecoder
+import java.security.MessageDigest
+import java.util.concurrent.TimeUnit
+
+internal class LoginRequired(message: String) : IOException(message)
+
+internal const val RE_WEB = "re_web"
+internal const val RE_CHECK = "re_check"
+private const val SIGN_IN = "Нажмите на значок глобуса в источнике, войдите на remanga.org и вернитесь в приложение."
+private const val REJECTED = "ReManga отклонила сеанс. Войдите заново через встроенный браузер."
+private const val GUEST = "Режим гостя. Включите «Сеанс ReManga» в настройках источника."
+
+/** The browser owns sign-in. Kuchie supplies the site's cookies on each source invocation. */
+internal class ReMangaClient(
+    client: OkHttpClient,
+    private val headers: Headers,
+    private val useBrowser: () -> Boolean,
+) {
+    private val browser = client.cookieJar
+    // Keep browser state in the host. Send only the API authorization, never the
+    // browser's entire cookie jar, and never cache account-specific responses.
+    private val api = client.newBuilder().cookieJar(CookieJar.NO_COOKIES)
+        .followRedirects(false).cache(null).build()
+    private val checkClient = api.newBuilder().callTimeout(10, TimeUnit.SECONDS).build()
+
+    private enum class State { CONFIRMED, REJECTED, UNAVAILABLE }
+    private class Check(val fingerprint: ByteArray, val state: State)
+    @Volatile private var last: Check? = null
+
+    private fun browserToken(): String? {
+        if (!useBrowser()) return null
+        val cookie = browser.loadForRequest("$SITE/".toHttpUrl()).lastOrNull {
+            it.name.equals("auth:token", true) || it.name.equals("auth%3Atoken", true)
+        } ?: return null
+        val raw = try {
+            URLDecoder.decode(cookie.value.replace("+", "%2B"), "UTF-8")
+        } catch (_: IllegalArgumentException) {
+            return null
+        }
+        val value = raw.trim().removeSurrounding("\"").removePrefix("Bearer ").trim()
+        return value.takeIf {
+            it.isNotEmpty() && it != "null" && it != "undefined" &&
+                it.all { c -> c in '!'..'~' && c != '"' && c != ';' }
+        }
+    }
+
+    private fun fingerprint(token: String) = MessageDigest.getInstance("SHA-256").digest(token.toByteArray())
+
+    private fun state(token: String): State? {
+        val check = last ?: return null
+        return check.state.takeIf { check.fingerprint.contentEquals(fingerprint(token)) }
+    }
+
+    fun resetCheck() { last = null }
+
+    fun status(): String {
+        if (!useBrowser()) return GUEST
+        val token = browserToken() ?: return SIGN_IN
+        return when (state(token)) {
+            State.CONFIRMED -> "Вход подтверждён. Обновите список глав в карточке."
+            State.REJECTED -> REJECTED
+            State.UNAVAILABLE -> "Не удалось проверить вход. Повторите проверку позже."
+            null -> "Сеанс браузера найден. Нажмите для проверки на ReManga."
+        }
+    }
+
+    fun checkLogin() {
+        val token = browserToken() ?: return resetCheck()
+        val outcome = try {
+            val response = request("$API/users/current/".toHttpUrl(), token, checkClient)
+            val user = response.optJSONObject("content") ?: response.optJSONObject("user") ?: response
+            if (user.optLong("id", 0) > 0 || user.text("username").isNotBlank()) {
+                State.CONFIRMED
+            } else State.UNAVAILABLE
+        } catch (_: LoginRequired) {
+            State.REJECTED
+        } catch (_: IOException) {
+            State.UNAVAILABLE
+        } catch (_: JSONException) {
+            State.UNAVAILABLE
+        }
+        if (token == browserToken()) last = Check(fingerprint(token), outcome)
+    }
+
+    fun get(url: String): JSONObject {
+        val target = url.toHttpUrl()
+        val token = browserToken()?.takeUnless { state(it) == State.REJECTED }
+        return try {
+            request(target, token, api)
+        } catch (e: LoginRequired) {
+            if (token == null) throw e
+            // A stale login should not break the public catalog. Retry once as
+            // guest, rebuilding the URL without user_data. Never retry a write.
+            if (token == browserToken()) last = Check(fingerprint(token), State.REJECTED)
+            request(target, null, api)
+        }
+    }
+
+    private fun request(url: HttpUrl, token: String?, transport: OkHttpClient): JSONObject {
+        require(url.isHttps && url.host == "api.remanga.org" && url.port == 443 &&
+            url.username.isEmpty() && url.password.isEmpty() && url.encodedPath.startsWith("/api/v2/"))
+        val target = if (token != null && url.encodedPath == "/api/v2/titles/chapters/") {
+            url.newBuilder().setQueryParameter("user_data", "1").build()
+        } else url
+        val req = Request.Builder().url(target).headers(headers)
+            .removeHeader("Authorization").removeHeader("Cookie")
+            .header("Accept", "application/json").header("x-client-name", "web")
+            .header("Cache-Control", "no-store")
+        if (token != null) req.header("Authorization", "Bearer $token")
+        return transport.newCall(req.build()).execute().use {
+            if (it.code == 401) {
+                val message = when {
+                    !useBrowser() -> GUEST
+                    token != null || browserToken()?.let(::state) == State.REJECTED -> REJECTED
+                    else -> SIGN_IN
+                }
+                throw LoginRequired(message)
+            }
+            if (!it.isSuccessful) throw IOException("ReManga: HTTP ${it.code}")
+            JSONObject(it.body!!.string())
+        }
+    }
+}

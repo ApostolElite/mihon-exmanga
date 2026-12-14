@@ -35,6 +35,61 @@ class KuchieTest {
     }
 
     private static boolean authenticated;
+    private static int expiredRequests;
+    private static int checks;
+    private static final String CHECK = """
+        {"method":"setPreferenceManga","preferences":[
+          {"key":"re_check","checkBoxPreference":{"value":true}},
+          {"key":"__mangayomi_bridge_context__","changedPreferenceKey":"re_check"}]}
+        """;
+    private static final String LIST = """
+        {"method":"getChapterList","mangaData":{"url":"/manga/demo","title":"Demo"}}
+        """;
+
+    private static void browserLogin(NetworkHelper network, String name, String value) {
+        network.getCookieJar().addCookie(new Cookie.Builder().name(name).value(value)
+            .domain("remanga.org").path("/").build());
+    }
+
+    private static void testReManga(NetworkHelper network, String apk) throws Exception {
+        var jar = network.getCookieJar();
+        jar.clear();
+        if (!invoke(apk, CHECK).toString().contains("глобус") || checks != 0)
+            throw new AssertionError("Missing WebView instructions");
+        browserLogin(network, "auth%3Atoken", "%22demo%2Bbrowser%22");
+        var status = invoke(apk, CHECK);
+        if (!status.toString().contains("Вход подтверждён") || checks != 1
+            || status.toString().contains("demo+browser") || status.toString().contains("private-name")
+            || status.at("/5/checkBoxPreference/value").asBoolean(true))
+            throw new AssertionError("Incorrect WebView status");
+        var chapters = invoke(apk, LIST);
+        if (chapters.size() != 3 || !"/manga/demo/789".equals(chapters.at("/0/url").asText())
+            || !authenticated) throw new AssertionError("Independent logins and purchased chapter");
+        if (invoke(apk, """
+            {"method":"getPageList","chapterData":{"url":"/manga/demo/789","name":"Member"}}
+            """).toString().contains("browser")) throw new AssertionError("Session in page response");
+        for (boolean web : new boolean[]{false, true}) {
+            invoke(apk, """
+                {"method":"setPreferenceManga","preferences":[
+                    {"key":"re_web","switchPreferenceCompat":{"value":%s}},
+                    {"key":"__mangayomi_bridge_context__","changedPreferenceKey":"re_web"}]}
+                """.formatted(web));
+            if (invoke(apk, LIST).size() != (web ? 3 : 2) || !authenticated)
+                throw new AssertionError("Guest mode changed the wrong source");
+        }
+        browserLogin(network, "auth%3Atoken", "expired");
+        if (invoke(apk, LIST).size() != 2 || expiredRequests != 1) throw new AssertionError("Guest retry");
+        if (!invoke(apk, "{\"method\":\"preferencesManga\"}").toString().contains("отклонила"))
+            throw new AssertionError("Expired session status");
+        jar.clear();
+        browserLogin(network, "auth:token", "demo+browser");
+        if (invoke(apk, LIST).size() != 3) throw new AssertionError("New browser login");
+        jar.clear();
+        browserLogin(network, "auth:token", "%ZZ");
+        if (invoke(apk, LIST).size() != 2) throw new AssertionError("Invalid cookie");
+        jar.clear();
+        if (invoke(apk, LIST).size() != 2) throw new AssertionError("Browser logout");
+    }
 
     private static String fixture(HttpUrl url) throws IOException {
         if (url.host().equals("exmanga.org")) {
@@ -107,14 +162,45 @@ class KuchieTest {
                     .code(valid ? 200 : 401).message("mock")
                     .body(ResponseBody.create(reply, MediaType.get("application/json"))).build();
             }
+            String auth = request.header("Authorization");
+            String path = request.url().encodedPath();
+            boolean member = "Bearer demo+browser".equals(auth);
+            boolean expired = "Bearer expired".equals(auth);
             if (request.url().host().equals("exmanga.org")) {
-                authenticated = "Bearer fixture-session".equals(request.header("Authorization"));
-            } else if (request.header("Authorization") != null) {
+                if (auth != null && !"Bearer fixture-session".equals(auth))
+                    throw new AssertionError("Wrong service credentials");
+                authenticated = auth != null;
+            } else if (auth != null && !member && !expired) {
                 throw new AssertionError("Unexpected authorization on ReManga");
             }
-            boolean restricted = chain.request().url().encodedPath().equals("/api/v2/titles/restricted/");
-            String body = restricted ? "{}" : fixture(chain.request().url());
-            return new Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+            if (expired) expiredRequests++;
+            boolean restricted = expired || path.equals("/api/v2/titles/restricted/");
+            String body;
+            if (restricted) {
+                body = "{}";
+            } else if (path.equals("/api/v2/users/current/")) {
+                if (!member) throw new AssertionError("Not signed in");
+                checks++;
+                body = """
+                    {"id":5,"username":"private-name"}
+                    """;
+            } else if (path.equals("/api/v2/titles/chapters/")) {
+                if ((member && !"1".equals(request.url().queryParameter("user_data")))
+                    || (!member && request.url().queryParameter("user_data") != null))
+                    throw new AssertionError("Wrong chapter query");
+                body = member ? """
+                    {"results":[{"id":789,"chapter":"3","is_paid":true,"is_bought":true},
+                                {"id":123,"chapter":"2.5","is_paid":false}],"next":null}
+                    """ : fixture(request.url());
+            } else if (path.equals("/api/v2/titles/chapters/789/")) {
+                if (!member) throw new AssertionError("Not signed in for page list");
+                body = """
+                    {"is_paid":true,"is_bought":true,"pages":[[{"link":"https://img.reimg.org/member.jpg"}]]}
+                    """;
+            } else {
+                body = fixture(request.url());
+            }
+            return new Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
                 .code(restricted ? 401 : 200).message("OK").body(ResponseBody.create(body, MediaType.get("application/json"))).build();
         }).build();
         // Install the test client before the APK is loaded. No external API or login needed.
@@ -148,7 +234,7 @@ class KuchieTest {
         var preferences = invoke(apk, """
             {"method":"preferencesManga"}
             """);
-        if (preferences.size() != 4 || !"all".equals(preferences.at("/0/key").asText())
+        if (preferences.size() != 6 || !"all".equals(preferences.at("/0/key").asText())
             || !"ex".equals(preferences.at("/1/key").asText())
             || !preferences.at("/1/switchPreferenceCompat/value").asBoolean())
             throw new AssertionError(preferences);
@@ -178,6 +264,7 @@ class KuchieTest {
         invoke(apk, """
             {"method":"getPageList","chapterData":{"url":"/manga/demo/123","name":"Demo"}}
             """);
+        testReManga(network, apk);
         for (boolean enabled : new boolean[]{false, true}) {
             invoke(apk, """
                 {"method":"setPreferenceManga","preferences":[

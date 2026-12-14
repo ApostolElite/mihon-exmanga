@@ -31,7 +31,7 @@ def kotlin(out,*src):
     run('java','-cp',cp,'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler','-no-stdlib','-no-reflect','-jvm-target','1.8','-classpath',cp,*src,'-d',build/out)
 kotlin('checks.jar','Reader.kt','test/ReaderTest.kt','tools/Sign.kt')
 run('java','-cp',cp+':build/checks.jar','eu.kanade.tachiyomi.extension.ru.exmanga.ReaderTestKt',*sys.argv[1:])
-kotlin('source.jar','ExManga.kt','Reader.kt')
+kotlin('source.jar','ExManga.kt','Reader.kt','ReMangaClient.kt')
 run('java','-cp','.cache/r8.jar','com.android.tools.r8.D8','--min-api','26','--output',build,'--classpath','build/api.jar','--classpath','build/pref.jar','--lib','.cache/android.jar','--classpath','.cache/kotlin-stdlib.jar','build/source.jar')
 pkg=ElementTree.parse('AndroidManifest.xml').getroot().get('package')
 drawable=build/'res/drawable'
