@@ -1,0 +1,78 @@
+{
+  "kotlin-stdlib.jar": [
+    "4ec0293bc3751423b203f1d8493251c57c42e73eb6377a6b8560d0974ff0a6df",
+    "https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-stdlib/2.4.10/kotlin-stdlib-2.4.10.jar"
+  ],
+  "kotlin-compiler-embeddable.jar": [
+    "9309638a2ee03e6bde9ef4b7444055a94b84ab906563675d71ff9aecb64da913",
+    "https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-compiler-embeddable/2.4.10/kotlin-compiler-embeddable-2.4.10.jar"
+  ],
+  "kotlin-script-runtime.jar": [
+    "f4a5b30c2fdfbe386b097101b7989dbeea3743c06396136664784e08e15c6899",
+    "https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-script-runtime/2.4.10/kotlin-script-runtime-2.4.10.jar"
+  ],
+  "kotlin-daemon-embeddable.jar": [
+    "547d969a2eab602fe0bdfd9fcb1b563a5c6d30099d3351394d6427eba8288467",
+    "https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-daemon-embeddable/2.4.10/kotlin-daemon-embeddable-2.4.10.jar"
+  ],
+  "kotlin-reflect.jar": [
+    "3277ac102ae17aad10a55abec75ff5696c8d109790396434b496e75087854203",
+    "https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-reflect/1.6.10/kotlin-reflect-1.6.10.jar"
+  ],
+  "kotlinx-coroutines-core-jvm.jar": [
+    "9860906a1937490bf5f3b06d2f0e10ef451e65b95b269f22daf68a3d1f5065c5",
+    "https://repo.maven.apache.org/maven2/org/jetbrains/kotlinx/kotlinx-coroutines-core-jvm/1.8.0/kotlinx-coroutines-core-jvm-1.8.0.jar"
+  ],
+  "trove4j.jar": [
+    "c5fd725bffab51846bf3c77db1383c60aaaebfe1b7fe2f00d23fe1b7df0a439d",
+    "https://repo.maven.apache.org/maven2/org/jetbrains/intellij/deps/trove4j/1.0.20200330/trove4j-1.0.20200330.jar"
+  ],
+  "annotations.jar": [
+    "ace2a10dc8e2d5fd34925ecac03e4988b2c0f851650c94b8cef49ba1bd111478",
+    "https://repo.maven.apache.org/maven2/org/jetbrains/annotations/13.0/annotations-13.0.jar"
+  ],
+  "okhttp.jar": [
+    "b1050081b14bb7a3a7e55a4d3ef01b5dcfabc453b4573a4fc019767191d5f4e0",
+    "https://repo.maven.apache.org/maven2/com/squareup/okhttp3/okhttp/4.12.0/okhttp-4.12.0.jar"
+  ],
+  "okio-jvm.jar": [
+    "67543f0736fc422ae927ed0e504b98bc5e269fda0d3500579337cb713da28412",
+    "https://repo.maven.apache.org/maven2/com/squareup/okio/okio-jvm/3.6.0/okio-jvm-3.6.0.jar"
+  ],
+  "json.jar": [
+    "3cf6cd6892e32e2b4c1c39e0f52f5248a2f5b37646fdfbb79a66b46b618414ed",
+    "https://repo.maven.apache.org/maven2/org/json/json/20240303/json-20240303.jar"
+  ],
+  "android.jar": [
+    "84072541cbb711eff89f7277100ff854929a446dba7ceb1b195c340e0b4fd3cb",
+    "https://repo.maven.apache.org/maven2/com/google/android/android/4.1.1.4/android-4.1.1.4.jar"
+  ],
+  "r8.jar": [
+    "9007144728d47b5f11338c9292d5b74899b6579ad9ddc6942d419e3600c3d6d7",
+    "https://dl.google.com/dl/android/maven2/com/android/tools/r8/8.6.27/r8-8.6.27.jar"
+  ],
+  "apksig.jar": [
+    "c070ed1394629d74641aa0906f60b2ffa1ee77e6366a1f93437f59717b1aeb89",
+    "https://dl.google.com/dl/android/maven2/com/android/tools/build/apksig/8.7.3/apksig-8.7.3.jar"
+  ],
+  "aapt2-linux.jar": [
+    "028916a040b58f34c9c89984e1bc48f8da6581662014f2b66391860def8b9c36",
+    "https://dl.google.com/dl/android/maven2/com/android/tools/build/aapt2/8.7.3-12006047/aapt2-8.7.3-12006047-linux.jar"
+  ],
+  "preference.aar": [
+    "40ca8adfdb7effb61facb39bd9ca2e2f3a40d106743b0cd6dc9e21e8bedd4f85",
+    "https://dl.google.com/dl/android/maven2/androidx/preference/preference/1.2.1/preference-1.2.1.aar"
+  ],
+  "extensions-lib.aar": [
+    "942a7433346117f19554fd2e67a27f56e11d1061a5cfbb89a01314190b916d09",
+    "https://jitpack.io/com/github/keiyoushi/extensions-lib/42255ee5fa/extensions-lib-42255ee5fa.aar"
+  ],
+  "injekt.jar": [
+    "b21f5df2e1f9b4c99747e4eae6e1488892fa90e429f800ae039a515208f85dfe",
+    "https://jitpack.io/com/github/null2264/injekt/injekt-core/4135455a2a/injekt-core-4135455a2a.jar"
+  ],
+  "injekt-api.jar": [
+    "62eae13a5bc2ce4c859ff1796bac68741b96870fa88fa5e5f1d9852429d51f96",
+    "https://jitpack.io/com/github/null2264/injekt/injekt-api/4135455a2a/injekt-api-4135455a2a.jar"
+  ]
+}

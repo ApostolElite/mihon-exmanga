@@ -1,0 +1,39 @@
+package eu.kanade.tachiyomi.extension.ru.exmanga
+
+import org.json.*
+import java.io.File
+
+fun main(args: Array<String>) {
+    check(titlePath("<13.10.2026>naruto_") == "/manga/%3C13.10.2026%3Enaruto_")
+    check(cover("/media/a.jpg") == "$SITE/media/a.jpg")
+    val title = JSONObject("""{"dir":"a","branches":[{"id":2},{"id":3,"subscribed":true}]}""")
+    var count = 0
+    val re: (String) -> JSONObject = { url ->
+        when {
+            "branch_id=2" in url -> JSONObject("""{"results":[{"id":1,"chapter":"1"}]}""")
+            "page=1" in url -> JSONObject("""{"next":2,"results":[{"id":3,"chapter":"3","is_paid":true}]}""")
+            "page=2" in url -> JSONObject("""{"next":null,"results":[{"id":2,"chapter":"2.5","is_paid":true,"is_bought":true}]}""")
+            else -> JSONObject("""{"is_paid":true}""")
+        }
+    }
+    val reader = Reader(re) { url ->
+        count++
+        when (url) {
+            "$EX/manga/history?dir=a" -> JSONArray("""[{"id":3}]""")
+            "$EX/chapter?id=3" -> JSONArray("""[[{"link":"https://exmanga.org/a?x=1"},{"link":"https://exmanga.org/b"}]]""")
+            else -> error("Unexpected URL")
+        }
+    }
+    check(reader.entries(title,false,false).single().number=="2.5")
+    check(runCatching { reader.pages(3,false) }.isFailure && count==0)
+    check(reader.entries(title,true,true).map { it.id }==listOf(3L,2L,1L))
+    check(reader.pages(3,true)==listOf("https://exmanga.org/a?x=1","https://exmanga.org/b"))
+    check(count==2)
+    check(runCatching { Reader({JSONObject("""{"pages":[[{"link":"https://evil.example.com/a"}]]}""")},{error("ex")}).pages(1,false) }.isFailure)
+    check(runCatching { Reader({JSONObject("""{"results":[{"id":1}],"next":1}""")},{error("ex")}).entries(title,false,false) }.isFailure)
+    if (args.isNotEmpty()) {
+        val live = Reader({ JSONObject(File(args[0],"chapter.json").readText()) }, { error("ex") })
+        check(live.pages(21625,false).size==45)
+    }
+    println("Reader tests passed")
+}
