@@ -36,7 +36,7 @@ class ExManga : HttpSource(), ConfigurableSource {
     private val prefs by lazy {
         Injekt.get<Application>().getSharedPreferences("source_$id", Context.MODE_PRIVATE)
     }
-    private val enabled get() = prefs.getBoolean("ex", false)
+    private val enabled get() = prefs.getBoolean("ex", true)
     private val external by lazy {
         client.newBuilder().cookieJar(CookieJar.NO_COOKIES).followRedirects(false)
             .callTimeout(15, TimeUnit.SECONDS).build()
@@ -135,7 +135,7 @@ class ExManga : HttpSource(), ConfigurableSource {
         val info = if (fetchDetails) manga(data).apply { initialized = true } else manga
         val list = if (!fetchChapters) chapters else reader.entries(data,prefs.getBoolean("all", false),enabled).map { e ->
             SChapter.create().apply {
-                this.url = "${manga.url}/${e.id}"
+                this.url = "${manga.url}/${e.id}" + if (e.external) "#exmanga" else ""
                 name = e.label
                 chapter_number = e.number.replace(',', '.').toFloatOrNull() ?: -1f
                 scanlator = e.group
@@ -146,7 +146,8 @@ class ExManga : HttpSource(), ConfigurableSource {
     }
 
     override suspend fun getPageList(chapter: SChapter) = withContext(Dispatchers.IO) {
-        reader.pages(chapter.url.substringAfterLast('/').toLong(),enabled).mapIndexed { i,url -> Page(i,"",url) }
+        val id = chapter.url.substringBefore('#').substringAfterLast('/').toLong()
+        reader.pages(id, enabled, chapter.url.endsWith("#exmanga")).mapIndexed { i,url -> Page(i,"",url) }
     }
 
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
@@ -156,7 +157,7 @@ class ExManga : HttpSource(), ConfigurableSource {
                 key = k
                 title = label
                 summary = hint
-                setDefaultValue(false)
+                setDefaultValue(k == "ex")
                 setOnPreferenceChangeListener { _, v ->
                     prefs.edit().putBoolean(k,v as Boolean).apply()
                     if (k == "ex" && !v) { generation.incrementAndGet(); session = null }

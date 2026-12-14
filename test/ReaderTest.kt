@@ -29,6 +29,24 @@ fun main(args: Array<String>) {
     check(reader.entries(title,true,true).map { it.id }==listOf(3L,2L,1L))
     check(reader.pages(3,true)==listOf("https://exmanga.org/a?x=1","https://exmanga.org/b"))
     check(count==2)
+    val combined = Reader(re) { url ->
+        check(url == "$EX/manga/history?dir=a")
+        JSONArray("""[{"id":2},{"id":3},{"id":4,"chapter":"4"},{"id":4},{"id":5,"chapter":"2,50"},
+            {"id":6},{"id":7,"branch_id":2},{"id":"bad"}]""")
+    }
+    val merged = combined.entries(title, false, true)
+    check(merged.map { it.id } == listOf(4L, 3L, 2L, 6L))
+    check(merged.filter { it.external }.map { it.id } == listOf(4L, 3L, 6L))
+    val onlyEx = Reader({ error("No ReManga request expected") }) { url ->
+        when (url) {
+            "$EX/manga/history?dir=a" -> JSONArray("""[{"id":4}]""")
+            "$EX/chapter?id=4" -> JSONObject("""{"pages":[{"link":"https://exmanga.org/page"}]}""")
+            else -> error(url)
+        }
+    }
+    check(onlyEx.entries(JSONObject("""{"dir":"a","branches":[]}"""),false,true).single().id == 4L)
+    check(onlyEx.pages(4,true,true).single() == "https://exmanga.org/page")
+    check(runCatching { onlyEx.pages(4,false,true) }.exceptionOrNull() is java.io.IOException)
     val offline = Reader(re) { throw java.io.IOException("offline") }
     check(offline.entries(title, true, true).map { it.id } == listOf(2L, 1L))
     val malformed = Reader(re) { JSONObject() }

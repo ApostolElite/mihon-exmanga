@@ -27,6 +27,23 @@ class KuchieTest {
     }
 
     private static String fixture(HttpUrl url) throws IOException {
+        if (url.host().equals("exmanga.org")) {
+            return switch (url.encodedPath()) {
+                case "/api/manga/history" -> {
+                    if (!"demo".equals(url.queryParameter("dir"))) throw new IOException("Wrong title");
+                    yield """
+                        {"success":true,"data":[{"id":123},{"id":456,"chapter":"2"},{"id":456}]}
+                        """;
+                }
+                case "/api/chapter" -> {
+                    if (!"456".equals(url.queryParameter("id"))) throw new IOException("Wrong chapter");
+                    yield """
+                        {"success":true,"data":[[{"link":"https://exmanga.org/extra.jpg"}]]}
+                        """;
+                }
+                default -> throw new IOException("Unexpected request: " + url);
+            };
+        }
         if (!url.host().equals("api.remanga.org")) throw new IOException("Unexpected host");
         return switch (url.encodedPath()) {
             case "/api/v2/titles/demo/" -> """
@@ -73,19 +90,26 @@ class KuchieTest {
         var chapters = invoke(apk, """
             {"method":"getChapterList","mangaData":{"url":"/manga/demo","title":"Demo"}}
             """);
-        if (chapters.size() != 1 || !"/manga/demo/123".equals(chapters.at("/0/url").asText())
+        if (chapters.size() != 2 || !"/manga/demo/123".equals(chapters.at("/0/url").asText())
             || chapters.at("/0/chapter_number").asDouble() != 2.5) throw new AssertionError(chapters);
         var pages = invoke(apk, """
             {"method":"getPageList","chapterData":{"url":"/manga/demo/123","name":"Demo"}}
             """);
         if (!"https://img.reimg.org/demo.jpg".equals(pages.at("/0/imageUrl").asText()))
             throw new AssertionError(pages);
+        String extra = chapters.at("/1/url").asText();
+        if (!chapters.at("/1/name").asText().contains("[ExManga]")) throw new AssertionError(chapters);
+        var extraPages = invoke(apk, """
+            {"method":"getPageList","chapterData":{"url":"%s","name":"Extra"}}
+            """.formatted(extra));
+        if (!"https://exmanga.org/extra.jpg".equals(extraPages.at("/0/imageUrl").asText()))
+            throw new AssertionError(extraPages);
         var preferences = invoke(apk, """
             {"method":"preferencesManga"}
             """);
         if (preferences.size() != 2 || !"all".equals(preferences.at("/0/key").asText())
             || !"ex".equals(preferences.at("/1/key").asText())
-            || preferences.at("/1/switchPreferenceCompat/value").asBoolean(true))
+            || !preferences.at("/1/switchPreferenceCompat/value").asBoolean())
             throw new AssertionError(preferences);
         var changed = invoke(apk, """
             {"method":"setPreferenceManga","preferences":[
