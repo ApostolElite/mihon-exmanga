@@ -1,0 +1,98 @@
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import eu.kanade.tachiyomi.network.NetworkHelper;
+import kotlin.LazyKt;
+import mextensionserver.MainKt;
+import mextensionserver.controller.JsonResponses;
+import mextensionserver.impl.MExtensionServerLoader;
+import mextensionserver.impl.MihonInvoker;
+import mextensionserver.model.DataBody;
+import okhttp3.*;
+import uy.kohesive.injekt.InjektKt;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Base64;
+
+// Run the DEX through Kuchie's server with its actual Android and Injekt bindings.
+class KuchieTest {
+    private static final ObjectMapper json = JsonResponses.INSTANCE.getMapper();
+
+    private static JsonNode invoke(String apk, String request) throws Exception {
+        DataBody data = json.readValue(request, DataBody.class);
+        var invocation = MExtensionServerLoader.INSTANCE.invokeWithExtension(
+            apk, null, ext -> MihonInvoker.INSTANCE.invokeMethod(ext, data));
+        return json.valueToTree(invocation.getResult());
+    }
+
+    private static String fixture(HttpUrl url) throws IOException {
+        if (!url.host().equals("api.remanga.org")) throw new IOException("Unexpected host");
+        return switch (url.encodedPath()) {
+            case "/api/v2/titles/demo/" -> """
+                {"dir":"demo","branches":[{"id":42}]}
+                """;
+            case "/api/v2/titles/chapters/" -> {
+                if (!"42".equals(url.queryParameter("branch_id"))) throw new IOException("Wrong branch");
+                yield """
+                    {"results":[{"id":123,"chapter":"2.5","is_paid":false}],"next":null}
+                    """;
+            }
+            case "/api/v2/titles/chapters/123/" -> """
+                {"pages":[[{"link":"https://img.reimg.org/demo.jpg"}]]}
+                """;
+            default -> throw new IOException("Unexpected request: " + url);
+        };
+    }
+
+    public static void main(String[] args) {
+        // The server starts a looper that would keep the test process running.
+        try {
+            run(args);
+            System.exit(0);
+        } catch (Throwable failure) {
+            failure.printStackTrace();
+            System.exit(1);
+        }
+    }
+
+    private static void run(String[] args) throws Exception {
+        MainKt.initApplication(args[1]);
+        NetworkHelper network = InjektKt.getInjekt().getInstance(NetworkHelper.class);
+        var client = network.getClient().newBuilder().addInterceptor(chain -> {
+            String body = fixture(chain.request().url());
+            return new Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                .code(200).message("OK").body(ResponseBody.create(body, MediaType.get("application/json"))).build();
+        }).build();
+        // Install the test client before the APK is loaded. No external API or login needed.
+        var field = NetworkHelper.class.getDeclaredField("client$delegate");
+        field.setAccessible(true);
+        field.set(network, LazyKt.lazyOf(client));
+
+        String apk = Base64.getEncoder().encodeToString(Files.readAllBytes(Path.of(args[0])));
+        var chapters = invoke(apk, """
+            {"method":"getChapterList","mangaData":{"url":"/manga/demo","title":"Demo"}}
+            """);
+        if (chapters.size() != 1 || !"/manga/demo/123".equals(chapters.at("/0/url").asText())
+            || chapters.at("/0/chapter_number").asDouble() != 2.5) throw new AssertionError(chapters);
+        var pages = invoke(apk, """
+            {"method":"getPageList","chapterData":{"url":"/manga/demo/123","name":"Demo"}}
+            """);
+        if (!"https://img.reimg.org/demo.jpg".equals(pages.at("/0/imageUrl").asText()))
+            throw new AssertionError(pages);
+        var preferences = invoke(apk, """
+            {"method":"preferencesManga"}
+            """);
+        if (preferences.size() != 2 || !"all".equals(preferences.at("/0/key").asText())
+            || !"ex".equals(preferences.at("/1/key").asText())
+            || preferences.at("/1/switchPreferenceCompat/value").asBoolean(true))
+            throw new AssertionError(preferences);
+        var changed = invoke(apk, """
+            {"method":"setPreferenceManga","preferences":[
+                {"key":"all","switchPreferenceCompat":{"value":true}},
+                {"key":"__mangayomi_bridge_context__","changedPreferenceKey":"all"}]}
+            """);
+        if (!changed.at("/0/switchPreferenceCompat/value").asBoolean()) throw new AssertionError(changed);
+        System.out.println("Kuchie APK tests passed");
+    }
+}

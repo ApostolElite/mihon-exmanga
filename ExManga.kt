@@ -1,6 +1,7 @@
 package eu.kanade.tachiyomi.extension.ru.exmanga
 
 import android.app.AlertDialog
+import android.app.Application
 import android.content.Context
 import android.text.InputType
 import android.widget.EditText
@@ -31,7 +32,10 @@ class ExManga : HttpSource(), ConfigurableSource {
     override val lang = "ru"
     override val supportsLatest = true
     override val baseUrl = SITE
-    private val prefs by lazy { Injekt.get<Context>().getSharedPreferences("source_$id", 0) }
+    // Kuchie registers Application in Injekt and uses this store for source settings.
+    private val prefs by lazy {
+        Injekt.get<Application>().getSharedPreferences("source_$id", Context.MODE_PRIVATE)
+    }
     private val enabled get() = prefs.getBoolean("ex", false)
     private val external by lazy {
         client.newBuilder().cookieJar(CookieJar.NO_COOKIES).followRedirects(false)
@@ -152,8 +156,7 @@ class ExManga : HttpSource(), ConfigurableSource {
                 key = k
                 title = label
                 summary = hint
-                isPersistent = false
-                isChecked = prefs.getBoolean(k,false)
+                setDefaultValue(false)
                 setOnPreferenceChangeListener { _, v ->
                     prefs.edit().putBoolean(k,v as Boolean).apply()
                     if (k == "ex" && !v) { generation.incrementAndGet(); session = null }
@@ -163,6 +166,8 @@ class ExManga : HttpSource(), ConfigurableSource {
         }
         toggle("all","Все ветки перевода","По умолчанию используется подписка или первая ветка. Обновите список глав после изменения.")
         toggle("ex","Подключить ExManga","Передаёт exmanga.org идентификаторы тайтлов и запрошенных глав. Купленные главы не выгружаются.")
+        // Kuchie supplies an Application, with no Activity to host Android dialogs.
+        if (ctx is Application) return
         screen.addPreference(Preference(ctx).apply {
             title = "Войти в ExManga"
             summary = "Только для этой сессии Mihon. Используйте отдельный аккаунт ExManga."

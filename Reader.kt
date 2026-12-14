@@ -2,6 +2,7 @@ package eu.kanade.tachiyomi.extension.ru.exmanga
 
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 import java.io.IOException
 import java.text.SimpleDateFormat
@@ -35,9 +36,21 @@ internal class Reader(val re: (String) -> JSONObject, val ex: (String) -> Any) {
         val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.ROOT).apply {
             timeZone = TimeZone.getTimeZone("Europe/Moscow")
         }
+        // A failed optional lookup must not discard free or purchased chapters.
+        var historyError: IOException? = null
         val available by lazy {
             val url = "$EX/manga/history".toHttpUrl().newBuilder().addQueryParameter("dir", dir).build()
-            (ex(url.toString()) as JSONArray).objects().map { it.getLong("id") }.toHashSet()
+            try {
+                val history = ex(url.toString()) as? JSONArray
+                    ?: throw IOException("ExManga: неверный формат списка глав")
+                history.objects().map { it.getLong("id") }.toHashSet()
+            } catch (e: IOException) {
+                historyError = e
+                emptySet<Long>()
+            } catch (e: JSONException) {
+                historyError = IOException("ExManga: не удалось прочитать список глав", e)
+                emptySet<Long>()
+            }
         }
         for (branch in if (all) branches else listOf(primary)) {
             val branchId = branch.getLong("id")
@@ -64,6 +77,7 @@ internal class Reader(val re: (String) -> JSONObject, val ex: (String) -> Any) {
                     ?: throw IOException("Неизвестный формат следующей страницы ReManga")
             }
         }
+        if (result.isEmpty()) historyError?.let { throw it }
         return if (!all) result.values.toList()
         else result.values.sortedByDescending { it.number.replace(',', '.').toDoubleOrNull() ?: -1.0 }
     }

@@ -29,6 +29,14 @@ fun main(args: Array<String>) {
     check(reader.entries(title,true,true).map { it.id }==listOf(3L,2L,1L))
     check(reader.pages(3,true)==listOf("https://exmanga.org/a?x=1","https://exmanga.org/b"))
     check(count==2)
+    val offline = Reader(re) { throw java.io.IOException("offline") }
+    check(offline.entries(title, true, true).map { it.id } == listOf(2L, 1L))
+    val malformed = Reader(re) { JSONObject() }
+    check(malformed.entries(title, false, true).single().id == 2L)
+    val paidOnly = Reader({ JSONObject("""{"results":[{"id":3,"is_paid":true}]}""") }) {
+        throw java.io.IOException("offline")
+    }
+    check(runCatching { paidOnly.entries(title, false, true) }.exceptionOrNull()?.message == "offline")
     check(runCatching { Reader({JSONObject("""{"pages":[[{"link":"https://evil.example.com/a"}]]}""")},{error("ex")}).pages(1,false) }.isFailure)
     check(runCatching { Reader({JSONObject("""{"results":[{"id":1}],"next":1}""")},{error("ex")}).entries(title,false,false) }.isFailure)
     if (args.isNotEmpty()) {
