@@ -5,9 +5,6 @@ import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
 import java.io.IOException
-import java.text.SimpleDateFormat
-import java.util.Locale
-import java.util.TimeZone
 
 internal const val SITE = "https://remanga.org"
 internal const val API = "https://api.remanga.org/api/v2"
@@ -25,19 +22,20 @@ internal fun cover(raw: String): String? = when {
     raw.startsWith("media/") -> "$SITE/$raw"
     else -> "$SITE/media/$raw"
 }
-internal data class Entry(val id: Long, val number: String, val label: String, val group: String, val date: Long, val external: Boolean = false)
+
+private fun JSONObject.paywall(): Paywall? {
+    if (!optBoolean("is_paid") || optBoolean("is_bought")) return null
+    return Paywall(timestamp(text("pub_date")), optDouble("price", 0.0) > 0.0 || optInt("purchase_type") == 1)
+}
+
 internal class Reader(val re: (String) -> JSONObject, val ex: (String) -> Any) {
-    fun entries(title: JSONObject, all: Boolean, useEx: Boolean): List<Entry> {
+    fun entries(title: JSONObject, all: Boolean, useEx: Boolean, preview: Boolean = false): List<Entry> {
         val branches = title.optJSONArray("branches").objects()
         val primary = branches.find { it.optBoolean("subscribed") } ?: branches.firstOrNull()
         if (primary == null && !useEx) throw IOException("Нет доступных веток перевода")
         val dir = title.getString("dir")
         val result = linkedMapOf<Long, Entry>()
-        val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.ROOT).apply {
-            timeZone = TimeZone.getTimeZone("Europe/Moscow")
-        }
         val selected = if (all) branches else listOfNotNull(primary)
-        val locked = linkedMapOf<Long, Entry>()
         for (branch in selected) {
             val branchId = branch.getLong("id")
             val team = branch.optJSONArray("publishers").objects().joinToString(", ") { it.text("name") }
@@ -49,16 +47,15 @@ internal class Reader(val re: (String) -> JSONObject, val ex: (String) -> Any) {
                 val rows = data.getJSONArray("results").objects()
                 for (row in rows) {
                     val id = row.getLong("id")
-                    val extra = row.optBoolean("is_paid") && !row.optBoolean("is_bought")
-                    if (extra && !useEx) continue
                     val num = row.text("chapter").ifBlank { row.text("index") }
-                    val label = listOf("Глава $num", row.text("name"), if (extra) "[ExManga]" else "")
-                        .filter { it.isNotBlank() }.joinToString(" ")
-                    val date = runCatching { fmt.parse(row.text("upload_date"))?.time }.getOrNull() ?: 0L
-                    val target = if (extra) locked else result
-                    target[id] = Entry(id, num, label, team.ifBlank { "Ветка $branchId" }, date, extra)
+                    result[id] = Entry(id, num, row.text("name"), team.ifBlank { "Ветка $branchId" },
+                        timestamp(row.text("upload_date")) ?: 0L, row.text("tome"), row.paywall())
                 }
+                // Kuchie requests the description separately. Avoid reloading an entire
+                // back catalogue for the purchase shortcuts in a series description.
                 if (rows.isEmpty() || data.isNull("next")) break
+                if (preview && (rows.none { result[it.getLong("id")]?.paywall?.canBuy == true } ||
+                    result.values.count { it.paywall?.canBuy == true } >= 120)) break
                 val next = data.text("next")
                 page = next.toIntOrNull() ?: SITE.toHttpUrl().resolve(next)?.queryParameter("page")?.toIntOrNull()
                     ?: throw IOException("Неизвестный формат следующей страницы ReManga")
@@ -75,37 +72,71 @@ internal class Reader(val re: (String) -> JSONObject, val ex: (String) -> Any) {
                 if (result.isEmpty()) throw IOException("ExManga: не удалось прочитать список глав", e)
                 null
             }
-            // ReManga wins on ID. Only use the number for matching different IDs
-            // when the translation is unambiguous. Never collapse other branches.
+            // Preserve the ReManga ID, order, date and title on a match. Only use
+            // volume + number as a fallback within one unambiguous translation.
             fun key(number: String) = number.replace(',', '.').toDoubleOrNull()
-            val numbers = result.values.mapNotNull { key(it.number) }.toMutableSet()
             val branchIds = selected.map { it.getLong("id") }.toSet()
-            for (row in history.objects()) {
+            val byNumber = result.values.groupBy { key(it.number) }
+            val seen = hashSetOf<Long>()
+            val extras = hashSetOf<Pair<String, Double>>()
+            val records = history.objects()
+            val knownIds = records.map { it.optLong("id") }.toSet()
+            for (row in records) {
                 val id = row.text("id").toLongOrNull() ?: continue
-                if (id <= 0 || id in result) continue
-                val known = locked[id]
+                if (id <= 0 || !seen.add(id)) continue
+                val known = result[id]
+                if (known != null) {
+                    if (known.paywall != null) result[id] = known.copy(exId = id)
+                    continue
+                }
                 val branch = row.optLong("branch_id", 0)
-                if (known == null && branch > 0 && branchIds.isNotEmpty() && branch !in branchIds) continue
-                val num = known?.number ?: row.text("chapter").ifBlank { row.text("index") }
+                if (branch > 0 && branchIds.isNotEmpty() && branch !in branchIds) continue
+                val num = row.text("chapter").ifBlank { row.text("index") }
+                val volume = row.text("tome")
                 val number = key(num)
-                if (!all && number != null && !numbers.add(number)) continue
-                val heading = if (num.isBlank()) "Глава (ID $id)" else "Глава $num"
-                val label = listOf(heading, row.text("name"), "[ExManga]").filter { it.isNotBlank() }.joinToString(" ")
-                val date = runCatching { fmt.parse(row.text("upload_date"))?.time }.getOrNull() ?: 0L
-                result[id] = known ?: Entry(id, num, label, "ExManga", date, true)
+                if (!all && number != null) {
+                    val matches = byNumber[number].orEmpty().filter {
+                        volume.isBlank() || it.volume.isBlank() || it.volume == volume
+                    }
+                    val match = matches.singleOrNull()
+                    if (match != null) {
+                        if (match.paywall != null && match.id !in knownIds && result[match.id]?.external == false)
+                            result[match.id] = match.copy(exId = id)
+                        continue
+                    }
+                    if (!extras.add(volume to number)) continue
+                }
+                result[id] = Entry(id, num, row.text("name"), "ExManga",
+                    timestamp(row.text("upload_date")) ?: 0L, volume, exId = id)
             }
         }
-        if (!all && result.values.none { it.external }) return result.values.toList()
+        if (!all && result.values.none { it.external && it.paywall == null }) return result.values.toList()
         return result.values.sortedByDescending { it.number.replace(',', '.').toDoubleOrNull() ?: -1.0 }
     }
 
-    fun pages(id: Long, useEx: Boolean, external: Boolean = false): List<String> {
-        require(id > 0)
-        // ExManga-only chapters need not have a corresponding ReManga detail URL.
-        val data = if (external) null else re("$API/titles/chapters/$id/")
-        val pages = if (data == null || (data.optBoolean("is_paid") && !data.optBoolean("is_bought"))) {
-            if (!useEx) throw IOException("Глава недоступна на ReManga")
-            when (val response = ex("$EX/chapter?id=$id")) {
+    fun pages(id: Long, useEx: Boolean, exId: Long? = null, checkRe: Boolean = false,
+        buyLinks: Boolean = true): List<String> {
+        require(id > 0 && (exId == null || exId > 0))
+        if (exId != null && !useEx && !checkRe) throw IOException("ExManga выключен. Обновите список глав.")
+        val data = when {
+            exId == null -> re("$API/titles/chapters/$id/")
+            checkRe || !useEx -> try {
+                re("$API/titles/chapters/$id/")
+            } catch (e: IOException) {
+                if (!useEx) throw e
+                null
+            }
+            else -> null
+        }
+        val locked = data?.paywall()
+        val pages = if (data == null || locked != null) {
+            if (exId == null || !useEx) {
+                val badge = locked?.badge(PaidView.DATE, System.currentTimeMillis()) ?: "[платно]"
+                val where = if (buyLinks && locked?.canBuy == true) "Описание → «Купить на ReManga»"
+                    else "Откройте WebView в карточке и проверьте доступ на сайте"
+                throw IOException("ReManga $badge. $where. После покупки нажмите ⋯ → Обновить.")
+            }
+            when (val response = ex("$EX/chapter?id=$exId")) {
                 is JSONArray -> response
                 is JSONObject -> response.optJSONArray("pages")
                 else -> null

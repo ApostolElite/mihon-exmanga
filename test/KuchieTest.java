@@ -34,6 +34,20 @@ class KuchieTest {
             """.formatted(key, value, value, key));
     }
 
+    private static JsonNode pref(JsonNode preferences, String key) {
+        for (var item : preferences)
+            if (item.path("key").asText().equals(key)) return item;
+        throw new AssertionError("Missing preference " + key);
+    }
+
+    private static JsonNode toggle(String apk, String key, boolean value) throws Exception {
+        return invoke(apk, """
+            {"method":"setPreferenceManga","preferences":[
+                {"key":"%s","switchPreferenceCompat":{"value":%s}},
+                {"key":"__mangayomi_bridge_context__","changedPreferenceKey":"%s"}]}
+            """.formatted(key, value, key));
+    }
+
     private static boolean authenticated;
     private static int expiredRequests;
     private static int checks;
@@ -60,7 +74,7 @@ class KuchieTest {
         var status = invoke(apk, CHECK);
         if (!status.toString().contains("Вход подтверждён") || checks != 1
             || status.toString().contains("demo+browser") || status.toString().contains("private-name")
-            || status.at("/5/checkBoxPreference/value").asBoolean(true))
+            || pref(status, "re_check").at("/checkBoxPreference/value").asBoolean(true))
             throw new AssertionError("Incorrect WebView status");
         var chapters = invoke(apk, LIST);
         if (chapters.size() != 3 || !"/manga/demo/789".equals(chapters.at("/0/url").asText())
@@ -91,12 +105,61 @@ class KuchieTest {
         if (invoke(apk, LIST).size() != 2) throw new AssertionError("Browser logout");
     }
 
+    private static void testPaid(String apk, JsonNode preferences) throws Exception {
+        String list = LIST.replace("demo", "paid");
+        String details = list.replace("getChapterList", "getDetailsManga");
+        var data = invoke(apk, list);
+        if (data.size() != 4 || !data.at("/0/name").asText().contains("платно до 22.12")
+            || !data.at("/1/name").asText().contains("[ExManga]")
+            || data.at("/2/name").asText().contains("платно")) throw new AssertionError(data);
+        var desc = invoke(apk, details).path("description").asText();
+        if (!desc.contains("Купить главу 41](https://remanga.org/manga/paid/457)")
+            || !desc.contains("Купить главу 40](https://remanga.org/manga/paid/456)")
+            || desc.contains("/455") || !desc.contains("Настройки") || !desc.endsWith("Описание"))
+            throw new AssertionError(desc);
+        if (!invoke(apk, """
+            {"method":"getChapterUrl","chapterData":{"url":"/manga/paid/456#exmanga","name":"Extra"}}
+            """).asText().equals("https://remanga.org/manga/paid/456")) throw new AssertionError("Website URL");
+        toggle(apk, "buy_links", false);
+        toggle(apk, "card_help", false);
+        if (!invoke(apk, details).path("description").asText().equals("Описание"))
+            throw new AssertionError("Disabled card links");
+        toggle(apk, "buy_links", true);
+        toggle(apk, "card_help", true);
+        toggle(apk, "ex_date", false);
+        if (!invoke(apk, list).at("/1/name").asText().equals("Глава 40 [ExManga]"))
+            throw new AssertionError("Dates hidden on ExManga");
+        toggle(apk, "ex_date", true);
+        var choices = pref(preferences,"paid_view").path("listPreference");
+        if (choices.path("valueIndex").asInt(-1) != 0 || choices.path("entryValues").size() != 5)
+            throw new AssertionError(choices);
+        for (int i : new int[]{1, 2, 3, 4, 0}) {
+            var changed = invoke(apk, """
+                {"method":"setPreferenceManga","preferences":[
+                    {"key":"paid_view","listPreference":{"valueIndex":%d,"entryValues":%s}},
+                    {"key":"__mangayomi_bridge_context__","changedPreferenceKey":"paid_view"}]}
+                """.formatted(i, choices.path("entryValues")));
+            if (pref(changed,"paid_view").at("/listPreference/valueIndex").asInt(-1) != i)
+                throw new AssertionError(changed);
+            var rows = invoke(apk, list);
+            String top = rows.at("/0/name").asText();
+            if (i == 4) {
+                if (rows.size() != 3 || !top.equals("Глава 40 [ExManga]")) throw new AssertionError(rows);
+            } else if (rows.size() != 4 || top.contains("до ") != (i == 0 || i == 1)
+                    || top.contains("ост.") != (i == 0 || i == 2)
+                    || !rows.at("/0/url").equals(data.at("/0/url"))) throw new AssertionError(rows);
+        }
+    }
+
     private static String fixture(HttpUrl url) throws IOException {
         if (url.host().equals("exmanga.org")) {
             return switch (url.encodedPath()) {
                 case "/api/manga/history" -> {
                     if ("restricted".equals(url.queryParameter("dir"))) yield """
                         {"success":true,"data":[{"id":456,"chapter":"40","index":40,"tome":1}]}
+                        """;
+                    if ("paid".equals(url.queryParameter("dir"))) yield """
+                        {"success":true,"data":[{"id":456,"chapter":"40"}]}
                         """;
                     if (!"demo".equals(url.queryParameter("dir"))) throw new IOException("Wrong title");
                     yield """
@@ -114,10 +177,19 @@ class KuchieTest {
         }
         if (!url.host().equals("api.remanga.org")) throw new IOException("Unexpected host");
         return switch (url.encodedPath()) {
+            case "/api/v2/titles/paid/" -> """
+                {"dir":"paid","description":"Описание","branches":[{"id":99}]}
+                """;
             case "/api/v2/titles/demo/" -> """
                 {"dir":"demo","branches":[{"id":42}]}
                 """;
             case "/api/v2/titles/chapters/" -> {
+                if ("99".equals(url.queryParameter("branch_id"))) yield """
+                    {"results":[{"id":457,"chapter":"41","is_paid":true,"price":"20.00","pub_date":"2099-12-22T00:00:00"},
+                                {"id":456,"chapter":"40","is_paid":true,"purchase_type":1,"pub_date":"2099-12-15T00:00:00"},
+                                {"id":455,"chapter":"39","is_paid":true,"is_bought":true,"price":"20.00"},
+                                {"id":454,"chapter":"38","is_paid":false}]}
+                    """;
                 if (!"42".equals(url.queryParameter("branch_id"))) throw new IOException("Wrong branch");
                 yield """
                     {"results":[{"id":123,"chapter":"2.5","is_paid":false}],"next":null}
@@ -162,6 +234,7 @@ class KuchieTest {
                     .code(valid ? 200 : 401).message("mock")
                     .body(ResponseBody.create(reply, MediaType.get("application/json"))).build();
             }
+            if (!request.method().equals("GET")) throw new AssertionError("Unexpected write");
             String auth = request.header("Authorization");
             String path = request.url().encodedPath();
             boolean member = "Bearer demo+browser".equals(auth);
@@ -234,16 +307,16 @@ class KuchieTest {
         var preferences = invoke(apk, """
             {"method":"preferencesManga"}
             """);
-        if (preferences.size() != 6 || !"all".equals(preferences.at("/0/key").asText())
-            || !"ex".equals(preferences.at("/1/key").asText())
-            || !preferences.at("/1/switchPreferenceCompat/value").asBoolean())
+        if (pref(preferences,"all").at("/switchPreferenceCompat/value").asBoolean(true)
+            || !pref(preferences,"ex").at("/switchPreferenceCompat/value").asBoolean())
             throw new AssertionError(preferences);
+        testPaid(apk, preferences);
         var changed = invoke(apk, """
             {"method":"setPreferenceManga","preferences":[
                 {"key":"all","switchPreferenceCompat":{"value":true}},
                 {"key":"__mangayomi_bridge_context__","changedPreferenceKey":"all"}]}
             """);
-        if (!changed.at("/0/switchPreferenceCompat/value").asBoolean()) throw new AssertionError(changed);
+        if (!pref(changed,"all").at("/switchPreferenceCompat/value").asBoolean()) throw new AssertionError(changed);
         change(apk, "ex_email", "demo@example.invalid");
         var bad = change(apk, "ex_password", "incorrect");
         if (bad.toString().contains("incorrect") || !bad.toString().contains("Ошибка входа"))
@@ -253,7 +326,7 @@ class KuchieTest {
         var saved = invoke(apk, "{\"method\":\"preferencesManga\"}");
         for (var snapshot : new JsonNode[]{ok, saved}) {
             if (snapshot.toString().contains("test-only") || snapshot.toString().contains("fixture-session")
-                || !snapshot.at("/3/editTextPreference/value").asText().isEmpty())
+                || !pref(snapshot, "ex_password").at("/editTextPreference/value").asText().isEmpty())
                 throw new AssertionError("Sensitive data in preferences");
         }
         String read = """

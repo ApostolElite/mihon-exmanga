@@ -9,6 +9,7 @@ import android.widget.LinearLayout
 import android.widget.Toast
 import androidx.preference.CheckBoxPreference
 import androidx.preference.EditTextPreference
+import androidx.preference.ListPreference
 import androidx.preference.Preference
 import androidx.preference.PreferenceScreen
 import androidx.preference.SwitchPreferenceCompat
@@ -38,6 +39,9 @@ class ExManga : HttpSource(), ConfigurableSource {
         Injekt.get<Application>().getSharedPreferences("source_$id", Context.MODE_PRIVATE)
     }
     private val enabled get() = prefs.getBoolean("ex", true)
+    private val paidView get() = PaidView.values().firstOrNull {
+        it.label == prefs.getString("paid_view", null)
+    } ?: PaidView.BOTH
     private val external by lazy {
         client.newBuilder().cookieJar(CookieJar.NO_COOKIES).followRedirects(false).cache(null)
             .callTimeout(15, TimeUnit.SECONDS).build()
@@ -60,12 +64,12 @@ class ExManga : HttpSource(), ConfigurableSource {
             session = null
             loginStatus = "Сессия истекла. Войдите снова"
         }
-        throw IOException("Войдите в ExManga в настройках источника")
+        throw IOException("Для входа в ExManga нажмите ExManga под названием → ⋯ → Настройки → Почта и пароль")
     }
 
     override fun headersBuilder() = super.headersBuilder().set("Referer", "$SITE/")
     override fun getMangaUrl(manga: SManga) = baseUrl + manga.url
-    override fun getChapterUrl(chapter: SChapter) = baseUrl + chapter.url
+    override fun getChapterUrl(chapter: SChapter) = baseUrl + chapter.url.substringBefore('#')
 
     private val remanga by lazy {
         ReMangaClient(client, headers) { prefs.getBoolean(RE_WEB, true) }
@@ -109,12 +113,15 @@ class ExManga : HttpSource(), ConfigurableSource {
     }
 
     private class Shelf : Filter.CheckBox("Мои закладки ExManga (нужен вход)")
-    override fun getFilterList() = FilterList(Shelf())
+    override fun getFilterList() = FilterList(
+        Filter.Header("⚙ Вход и главы → закройте фильтры → ⋯ → Настройки"),
+        Shelf(),
+    )
     override suspend fun getPopularManga(page: Int) = listing(page,"","-score")
     override suspend fun getLatestUpdates(page: Int) = listing(page,"","-chapter_date")
     override suspend fun getSearchManga(page: Int, query: String, filters: FilterList): MangasPage {
         if (filters.filterIsInstance<Shelf>().any { it.state }) return withContext(Dispatchers.IO) {
-            if (session == null) throw IOException("Войдите в ExManga в настройках источника")
+            if (session == null) throw IOException("Откройте ⋯ → Настройки в каталоге ExManga. Введите почту и пароль.")
             val skip = (page - 1) * 50
             val data = ex("$EX/bookmark?skip=$skip&take=50") as JSONObject
             val items = data.getJSONArray("result").objects().filter { it.optInt("type") > 0 }
@@ -157,19 +164,46 @@ class ExManga : HttpSource(), ConfigurableSource {
             null
         }
         val info = if (fetchDetails && data != null) manga(data).apply { initialized = true } else manga
-        val list = if (!fetchChapters) chapters else {
-            val entries = try {
-                reader.entries(data ?: JSONObject().put("dir", dir), prefs.getBoolean("all", false), enabled)
+        val all = prefs.getBoolean("all", false)
+        val view = paidView
+        val showExDate = prefs.getBoolean("ex_date", true)
+        val entries = if (!fetchChapters) emptyList() else {
+            try {
+                reader.entries(data ?: JSONObject().put("dir", dir), all, enabled)
             } catch (e: LoginRequired) {
                 if (!enabled) throw e
                 loginError = e
                 reader.entries(JSONObject().put("dir", dir), false, true)
             }
+        }
+        if (fetchDetails) {
+            val help = prefs.getBoolean("card_help", true)
+            val buy = prefs.getBoolean("buy_links", true)
+            if (data == null) {
+                info.description = cardDescription("Откройте WebView, войдите на ReManga и нажмите ⋯ → Обновить.",
+                    dir, emptyList(), help, all)
+            } else if (help || buy) {
+                val purchases = when {
+                    !buy -> emptyList()
+                    fetchChapters -> entries
+                    else -> try {
+                        reader.entries(data, all, useEx = false, preview = true)
+                    } catch (_: IOException) {
+                        emptyList()
+                    } catch (_: org.json.JSONException) {
+                        emptyList()
+                    }
+                }
+                info.description = cardDescription(info.description, dir, purchases, help, all)
+            }
+        }
+        val list = if (!fetchChapters) chapters else {
             if (entries.isEmpty()) loginError?.let { throw it }
-            entries.map { e ->
+            val now = System.currentTimeMillis()
+            entries.filter { view != PaidView.HIDE || it.paywall == null || it.external }.map { e ->
                 SChapter.create().apply {
-                    this.url = "${manga.url}/${e.id}" + if (e.external) "#exmanga" else ""
-                    name = e.label
+                    this.url = "${manga.url}/${e.id}${e.suffix}"
+                    name = e.label(view, showExDate, now)
                     chapter_number = e.number.replace(',', '.').toFloatOrNull() ?: -1f
                     scanlator = e.group
                     date_upload = e.date
@@ -181,44 +215,74 @@ class ExManga : HttpSource(), ConfigurableSource {
 
     override suspend fun getPageList(chapter: SChapter) = withContext(Dispatchers.IO) {
         val id = chapter.url.substringBefore('#').substringAfterLast('/').toLong()
-        reader.pages(id, enabled, chapter.url.endsWith("#exmanga")).mapIndexed { i,url -> Page(i,"",url) }
+        val route = chapter.url.substringAfter('#', "")
+        val exId = when {
+            route == "exmanga" -> id
+            route.startsWith("exmanga:") -> route.substringAfter(':').toLong()
+            else -> null
+        }
+        val checkRe = prefs.getBoolean("check_purchase", true) && chapter.scanlator != "ExManga"
+        reader.pages(id, enabled, exId, checkRe, prefs.getBoolean("buy_links", true)).mapIndexed { i,url -> Page(i,"",url) }
     }
 
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
         val ctx = screen.context
-        fun toggle(k:String, label:String, hint:String) {
+        var refreshLogin: (() -> Unit)? = null
+        fun toggle(k: String, label: String, hint: String, default: Boolean = true) {
             screen.addPreference(SwitchPreferenceCompat(ctx).apply {
                 key = k
                 title = label
                 summary = hint
-                setDefaultValue(k == "ex" || k == RE_WEB)
+                setDefaultValue(default)
                 setOnPreferenceChangeListener { _, v ->
                     prefs.edit().putBoolean(k,v as Boolean).apply()
                     if (k == "ex" && !v) signOut()
                     if (k == RE_WEB) remanga.resetCheck()
+                    if (k == "ex" || k == RE_WEB) refreshLogin?.invoke()
                     true
                 }
             })
         }
-        toggle("all","Все ветки перевода","По умолчанию используется подписка или первая ветка. Обновите список глав после изменения.")
-        toggle("ex","Подключить ExManga","Передаёт exmanga.org идентификаторы тайтлов и запрошенных глав. Купленные главы не выгружаются.")
+        screen.addPreference(ListPreference(ctx).apply {
+            key = "paid_view"
+            title = "📖 Платные главы ReManga"
+            val choices = PaidView.values().map { it.label }.toTypedArray<CharSequence>()
+            entries = choices
+            entryValues = choices
+            setDefaultValue(PaidView.BOTH.label)
+            setOnPreferenceChangeListener { _, value ->
+                prefs.edit().putString("paid_view", value.toString()).apply()
+                true
+            }
+        })
+        toggle("buy_links", "«Купить» в описании", "Ссылка ведёт на главу в ReManga. Оплата только на сайте.")
+        toggle("ex_date", "Сроки у глав [ExManga]", "Когда они станут бесплатными на ReManga.")
+        toggle("check_purchase", "Сначала проверить ReManga", "Если главу уже купили или открыли, читать её с ReManga. Иначе — с ExManga.")
+        toggle("all", "Все переводы", "Выключено — только ваша или первая ветка.", false)
+        toggle("ex", "📚 Подключить ExManga", "Искать дополнительные главы по ID. Выключите для выхода.")
         // Kuchie supplies an Application, with no Activity to host Android dialogs.
         if (ctx is Application) {
-            setupKuchieLogin(screen)
-            toggle(RE_WEB, "Сеанс ReManga", "Войдите на remanga.org через глобус в источнике. Выключите для чтения в гостевом режиме.")
+            val refreshEx = setupKuchieLogin(screen)
+            toggle(RE_WEB, "🌐 Сеанс ReManga", "Откройте WebView в карточке и войдите на сайте. Выключите для чтения как гость.")
             // Kuchie implements a subset of AndroidX. Returning false turns the
             // checkbox into an action and leaves it ready for the next check.
-            screen.addPreference(CheckBoxPreference(ctx).apply {
-                key = RE_CHECK
-                title = "Проверить вход ReManga"
-                setDefaultValue(false)
-                summary = remanga.status()
-                setOnPreferenceChangeListener { _, _ ->
-                    remanga.checkLogin()
-                    summary = remanga.status()
-                    false
-                }
-            })
+            val check = CheckBoxPreference(ctx)
+            fun refreshRe() {
+                val message = remanga.status()
+                check.title = if (message.startsWith("Вход подтверждён")) "✓ Вы вошли в ReManga" else "Проверить вход ReManga"
+                check.summary = message
+            }
+            check.key = RE_CHECK
+            check.setDefaultValue(false)
+            check.setOnPreferenceChangeListener { _, _ ->
+                remanga.checkLogin()
+                refreshRe()
+                false
+            }
+            screen.addPreference(check)
+            refreshRe()
+            refreshLogin = { refreshEx(); refreshRe() }
+            toggle("card_help", "⚙ Подсказка в карточке", "Как найти это меню. После изменений нажмите ⋯ → Обновить в карточке.")
             return
         }
         screen.addPreference(Preference(ctx).apply {
@@ -241,25 +305,29 @@ class ExManga : HttpSource(), ConfigurableSource {
 
     // Kuchie sends changes through setPreferenceManga. Returning false keeps the
     // input out of SharedPreferences and the preference snapshot sent to iOS.
-    private fun setupKuchieLogin(screen: PreferenceScreen) {
+    private fun setupKuchieLogin(screen: PreferenceScreen): () -> Unit {
         val ctx = screen.context
-        screen.addPreference(EditTextPreference(ctx).apply {
+        val emailField = EditTextPreference(ctx)
+        val passwordField = EditTextPreference(ctx)
+        fun refresh() {
+            emailField.summary = loginEmail.ifBlank { "Только для текущего сеанса" }
+            passwordField.title = if (session != null) "✓ Вы вошли в ExManga" else "2. Пароль ExManga и вход"
+            passwordField.summary = loginStatus
+        }
+        screen.addPreference(emailField.apply {
             key = "ex_email"
-            title = "Почта ExManga"
-            summary = if (loginEmail.isEmpty()) "Только для текущего сеанса" else loginEmail
+            title = "1. Почта ExManga"
             setDefaultValue("")
             setOnPreferenceChangeListener { _, value ->
                 signOut()
                 loginEmail = value.toString().trim()
                 if (loginEmail.isNotEmpty()) loginStatus = "Введите пароль для входа"
-                summary = loginEmail.ifEmpty { "Только для текущего сеанса" }
+                refresh()
                 false
             }
         })
-        screen.addPreference(EditTextPreference(ctx).apply {
+        screen.addPreference(passwordField.apply {
             key = "ex_password"
-            title = "Пароль ExManga"
-            summary = loginStatus
             dialogTitle = "Войти в ExManga"
             dialogMessage = "Kuchie показывает вводимый пароль. При подтверждении он отправится на exmanga.org. Расширение его не сохраняет."
             setDefaultValue("")
@@ -280,10 +348,12 @@ class ExManga : HttpSource(), ConfigurableSource {
                         }
                     }
                 }
-                summary = loginStatus
+                refresh()
                 false
             }
         })
+        refresh()
+        return ::refresh
     }
 
     private fun authenticate(email: String, password: String): String? {
