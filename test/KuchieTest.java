@@ -30,6 +30,9 @@ class KuchieTest {
         if (url.host().equals("exmanga.org")) {
             return switch (url.encodedPath()) {
                 case "/api/manga/history" -> {
+                    if ("restricted".equals(url.queryParameter("dir"))) yield """
+                        {"success":true,"data":[{"id":456,"chapter":"40","index":40,"tome":1}]}
+                        """;
                     if (!"demo".equals(url.queryParameter("dir"))) throw new IOException("Wrong title");
                     yield """
                         {"success":true,"data":[{"id":123},{"id":456,"chapter":"2"},{"id":456}]}
@@ -77,9 +80,10 @@ class KuchieTest {
         MainKt.initApplication(args[1]);
         NetworkHelper network = InjektKt.getInjekt().getInstance(NetworkHelper.class);
         var client = network.getClient().newBuilder().addInterceptor(chain -> {
-            String body = fixture(chain.request().url());
+            boolean restricted = chain.request().url().encodedPath().equals("/api/v2/titles/restricted/");
+            String body = restricted ? "{}" : fixture(chain.request().url());
             return new Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
-                .code(200).message("OK").body(ResponseBody.create(body, MediaType.get("application/json"))).build();
+                .code(restricted ? 401 : 200).message("OK").body(ResponseBody.create(body, MediaType.get("application/json"))).build();
         }).build();
         // Install the test client before the APK is loaded. No external API or login needed.
         var field = NetworkHelper.class.getDeclaredField("client$delegate");
@@ -104,6 +108,11 @@ class KuchieTest {
             """.formatted(extra));
         if (!"https://exmanga.org/extra.jpg".equals(extraPages.at("/0/imageUrl").asText()))
             throw new AssertionError(extraPages);
+        var restricted = invoke(apk, """
+            {"method":"getChapterList","mangaData":{"url":"/manga/restricted","title":"Restricted"}}
+            """);
+        if (restricted.size() != 1 || restricted.at("/0/chapter_number").asInt() != 40)
+            throw new AssertionError(restricted);
         var preferences = invoke(apk, """
             {"method":"preferencesManga"}
             """);

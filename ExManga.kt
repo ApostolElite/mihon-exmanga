@@ -52,6 +52,8 @@ class ExManga : HttpSource(), ConfigurableSource {
         .firstOrNull { it.name.equals("auth:token", true) || it.name.equals("auth%3Atoken", true) }
         ?.let { URLDecoder.decode(it.value, "UTF-8") }?.takeIf { it.isNotBlank() }
 
+    private class LoginRequired : IOException("Для просмотра тайтла войдите в ReManga")
+
     private fun re(url: String): JSONObject {
         val u = url.toHttpUrl()
         require(u.isHttps && u.host == "api.remanga.org")
@@ -62,6 +64,7 @@ class ExManga : HttpSource(), ConfigurableSource {
             .header("Accept", "application/json").header("x-client-name", "web")
         if (jwt != null) req.header("Authorization", "Bearer $jwt")
         return client.newCall(req.build()).execute().use {
+            if (it.code == 401) throw LoginRequired()
             if (!it.isSuccessful) throw IOException("ReManga: HTTP ${it.code}")
             JSONObject(it.body!!.string())
         }
@@ -74,8 +77,10 @@ class ExManga : HttpSource(), ConfigurableSource {
         if (login != null) req.post(login.toString().toRequestBody("application/json".toMediaType()))
         else session?.let { req.header("Authorization", "Bearer $it") }
         return external.newCall(req.build()).execute().use {
+            if (it.code == 401) throw IOException("Для чтения требуется вход в ExManga")
             if (!it.isSuccessful) throw IOException("ExManga: HTTP ${it.code}")
             val body = JSONObject(it.body!!.string())
+            if (body.optInt("statusCode") == 401) throw IOException("Для чтения требуется вход в ExManga")
             if (!body.optBoolean("success")) throw IOException("ExManga: запрос отклонён. Проверьте вход")
             body.get("data")
         }
@@ -113,7 +118,16 @@ class ExManga : HttpSource(), ConfigurableSource {
                 .mapNotNull { it.optJSONObject("manga") }.filter { it.text("dir").isNotBlank() }
             MangasPage(items.map(::manga), skip + 50 < data.getInt("total"))
         }
-        return listing(page,query.trim(),"-score")
+        val input = query.trim()
+        if (input.startsWith("$SITE/manga/")) {
+            val dir = input.toHttpUrl().pathSegments[1]
+            val item = SManga.create().apply {
+                url = titlePath(dir)
+                title = dir.replace('-', ' ')
+            }
+            return MangasPage(if (page == 1) listOf(item) else emptyList(), false)
+        }
+        return listing(page,input,"-score")
     }
 
     private suspend fun listing(page: Int, query: String, order: String) = withContext(Dispatchers.IO) {
@@ -131,15 +145,29 @@ class ExManga : HttpSource(), ConfigurableSource {
         fetchChapters: Boolean): SMangaUpdate = withContext(Dispatchers.IO) {
         val dir = getMangaUrl(manga).toHttpUrl().pathSegments.last()
         val url = "$API/titles/".toHttpUrl().newBuilder().addPathSegment(dir).addPathSegment("").build()
-        val data = re(url.toString())
-        val info = if (fetchDetails) manga(data).apply { initialized = true } else manga
-        val list = if (!fetchChapters) chapters else reader.entries(data,prefs.getBoolean("all", false),enabled).map { e ->
-            SChapter.create().apply {
-                this.url = "${manga.url}/${e.id}" + if (e.external) "#exmanga" else ""
-                name = e.label
-                chapter_number = e.number.replace(',', '.').toFloatOrNull() ?: -1f
-                scanlator = e.group
-                date_upload = e.date
+        val data = try {
+            re(url.toString())
+        } catch (e: LoginRequired) {
+            if (!enabled) throw e
+            null
+        }
+        val info = if (fetchDetails && data != null) manga(data).apply { initialized = true } else manga
+        val list = if (!fetchChapters) chapters else {
+            val entries = try {
+                reader.entries(data ?: JSONObject().put("dir", dir), prefs.getBoolean("all", false), enabled)
+            } catch (e: LoginRequired) {
+                if (!enabled) throw e
+                reader.entries(JSONObject().put("dir", dir), false, true)
+            }
+            if (data == null && entries.isEmpty()) throw LoginRequired()
+            entries.map { e ->
+                SChapter.create().apply {
+                    this.url = "${manga.url}/${e.id}" + if (e.external) "#exmanga" else ""
+                    name = e.label
+                    chapter_number = e.number.replace(',', '.').toFloatOrNull() ?: -1f
+                    scanlator = e.group
+                    date_upload = e.date
+                }
             }
         }
         SMangaUpdate(info,list)
