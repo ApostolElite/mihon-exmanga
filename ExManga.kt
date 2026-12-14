@@ -18,16 +18,11 @@ import eu.kanade.tachiyomi.source.online.HttpSource
 import eu.kanade.tachiyomi.source.model.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import okhttp3.*
 import okhttp3.HttpUrl.Companion.toHttpUrl
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 import java.io.IOException
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicLong
 
 class ExManga : HttpSource(), ConfigurableSource {
     override val name = "ExManga"
@@ -42,29 +37,8 @@ class ExManga : HttpSource(), ConfigurableSource {
     private val paidView get() = PaidView.values().firstOrNull {
         it.label == prefs.getString("paid_view", null)
     } ?: PaidView.BOTH
-    private val external by lazy {
-        client.newBuilder().cookieJar(CookieJar.NO_COOKIES).followRedirects(false).cache(null)
-            .callTimeout(15, TimeUnit.SECONDS).build()
-    }
-    private val generation = AtomicLong()
-    @Volatile private var session: String? = null
-
-    @Volatile private var loginEmail = ""
-    @Volatile private var loginStatus = "Сначала укажите почту ExManga"
-
-    private fun signOut() {
-        generation.incrementAndGet()
-        session = null
-        loginEmail = ""
-        loginStatus = "Сначала укажите почту ExManga"
-    }
-
-    private fun needsLogin(previous: String?): Nothing {
-        if (previous != null && previous == session) {
-            session = null
-            loginStatus = "Сессия истекла. Войдите снова"
-        }
-        throw IOException("Для входа в ExManga нажмите ExManga под названием → ⋯ → Настройки → Почта и пароль")
+    private val account by lazy {
+        ExMangaAccount(client, prefs, ExSessionStore(Injekt.get<Application>(), id))
     }
 
     override fun headersBuilder() = super.headersBuilder().set("Referer", "$SITE/")
@@ -76,23 +50,7 @@ class ExManga : HttpSource(), ConfigurableSource {
     }
     private fun re(url: String) = remanga.get(url)
 
-    private fun ex(url: String, login: JSONObject? = null): Any {
-        if (!enabled) throw IOException("Включите ExManga в настройках источника")
-        require(url.startsWith("$EX/") && url.toHttpUrl().host == "exmanga.org")
-        val req = Request.Builder().url(url).header("version","4.3.0")
-        val current = if (login == null) session else null
-        if (login != null) req.post(login.toString().toRequestBody("application/json".toMediaType()))
-        else current?.let { req.header("Authorization", "Bearer $it") }
-        return external.newCall(req.build()).execute().use {
-            if (it.code == 401) needsLogin(current)
-            if (!it.isSuccessful) throw IOException("ExManga: HTTP ${it.code}")
-            val body = JSONObject(it.body!!.string())
-            if (body.optInt("statusCode") == 401) needsLogin(current)
-            if (!body.optBoolean("success")) throw IOException("ExManga: запрос отклонён. Проверьте вход")
-            body.get("data")
-        }
-    }
-    private val reader = Reader(::re) { ex(it) }
+    private val reader = Reader(::re) { account.get(it) }
 
     private fun manga(o: JSONObject) = SManga.create().apply {
         url = titlePath(o.getString("dir"))
@@ -121,9 +79,9 @@ class ExManga : HttpSource(), ConfigurableSource {
     override suspend fun getLatestUpdates(page: Int) = listing(page,"","-chapter_date")
     override suspend fun getSearchManga(page: Int, query: String, filters: FilterList): MangasPage {
         if (filters.filterIsInstance<Shelf>().any { it.state }) return withContext(Dispatchers.IO) {
-            if (session == null) throw IOException("Откройте ⋯ → Настройки в каталоге ExManga. Введите почту и пароль.")
+            if (!account.hasSession) throw IOException("Откройте ⋯ → Настройки в каталоге ExManga. Введите почту и пароль.")
             val skip = (page - 1) * 50
-            val data = ex("$EX/bookmark?skip=$skip&take=50") as JSONObject
+            val data = account.get("$EX/bookmark?skip=$skip&take=50") as JSONObject
             val items = data.getJSONArray("result").objects().filter { it.optInt("type") > 0 }
                 .mapNotNull { it.optJSONObject("manga") }.filter { it.text("dir").isNotBlank() }
             MangasPage(items.map(::manga), skip + 50 < data.getInt("total"))
@@ -236,32 +194,18 @@ class ExManga : HttpSource(), ConfigurableSource {
                 setDefaultValue(default)
                 setOnPreferenceChangeListener { _, v ->
                     prefs.edit().putBoolean(k,v as Boolean).apply()
-                    if (k == "ex" && !v) signOut()
+                    if (k == "ex" && !v) account.signOut()
+                    if (k == REMEMBER_EX) account.updatePersistence()
                     if (k == RE_WEB) remanga.resetCheck()
-                    if (k == "ex" || k == RE_WEB) refreshLogin?.invoke()
+                    if (k == "ex" || k == RE_WEB || k == REMEMBER_EX) refreshLogin?.invoke()
                     true
                 }
             })
         }
-        screen.addPreference(ListPreference(ctx).apply {
-            key = "paid_view"
-            title = "📖 Платные главы ReManga"
-            val choices = PaidView.values().map { it.label }.toTypedArray<CharSequence>()
-            entries = choices
-            entryValues = choices
-            setDefaultValue(PaidView.BOTH.label)
-            setOnPreferenceChangeListener { _, value ->
-                prefs.edit().putString("paid_view", value.toString()).apply()
-                true
-            }
-        })
-        toggle("buy_links", "«Купить» в описании", "Ссылка ведёт на главу в ReManga. Оплата только на сайте.")
-        toggle("ex_date", "Сроки у глав [ExManga]", "Когда они станут бесплатными на ReManga.")
-        toggle("check_purchase", "Сначала проверить ReManga", "Если главу уже купили или открыли, читать её с ReManga. Иначе — с ExManga.")
-        toggle("all", "Все переводы", "Выключено — только ваша или первая ветка.", false)
-        toggle("ex", "📚 Подключить ExManga", "Искать дополнительные главы по ID. Выключите для выхода.")
+        toggle("ex", "📚 Подключить ExManga", "Искать дополнительные главы. Выключение удалит сохранённый вход.")
         // Kuchie supplies an Application, with no Activity to host Android dialogs.
         if (ctx is Application) {
+            toggle(REMEMBER_EX, "Запоминать вход ExManga", "Хранить сеанс на этом устройстве. Пароль не сохраняется.")
             val refreshEx = setupKuchieLogin(screen)
             toggle(RE_WEB, "🌐 Сеанс ReManga", "Откройте WebView в карточке и войдите на сайте. Выключите для чтения как гость.")
             // Kuchie implements a subset of AndroidX. Returning false turns the
@@ -282,6 +226,24 @@ class ExManga : HttpSource(), ConfigurableSource {
             screen.addPreference(check)
             refreshRe()
             refreshLogin = { refreshEx(); refreshRe() }
+        }
+        screen.addPreference(ListPreference(ctx).apply {
+            key = "paid_view"
+            title = "📖 Платные главы ReManga"
+            val choices = PaidView.values().map { it.label }.toTypedArray<CharSequence>()
+            entries = choices
+            entryValues = choices
+            setDefaultValue(PaidView.BOTH.label)
+            setOnPreferenceChangeListener { _, value ->
+                prefs.edit().putString("paid_view", value.toString()).apply()
+                true
+            }
+        })
+        toggle("buy_links", "«Купить» в описании", "Ссылка ведёт на главу в ReManga. Оплата только на сайте.")
+        toggle("ex_date", "Сроки у глав [ExManga]", "Когда они станут бесплатными на ReManga.")
+        toggle("check_purchase", "Сначала проверить ReManga", "Если главу уже купили или открыли, читать её с ReManga. Иначе — с ExManga.")
+        toggle("all", "Все переводы", "Выключено — только ваша или первая ветка.", false)
+        if (ctx is Application) {
             toggle("card_help", "⚙ Подсказка в карточке", "Как найти это меню. После изменений нажмите ⋯ → Обновить в карточке.")
             return
         }
@@ -296,7 +258,7 @@ class ExManga : HttpSource(), ConfigurableSource {
         screen.addPreference(Preference(ctx).apply {
             title = "Выйти из ExManga"
             setOnPreferenceClickListener {
-                signOut()
+                account.signOut()
                 Toast.makeText(ctx,"Сессия очищена",Toast.LENGTH_SHORT).show()
                 true
             }
@@ -309,19 +271,19 @@ class ExManga : HttpSource(), ConfigurableSource {
         val ctx = screen.context
         val emailField = EditTextPreference(ctx)
         val passwordField = EditTextPreference(ctx)
+        val verify = CheckBoxPreference(ctx)
         fun refresh() {
-            emailField.summary = loginEmail.ifBlank { "Только для текущего сеанса" }
-            passwordField.title = if (session != null) "✓ Вы вошли в ExManga" else "2. Пароль ExManga и вход"
-            passwordField.summary = loginStatus
+            emailField.summary = account.emailHint()
+            passwordField.title = account.loginTitle()
+            passwordField.summary = account.status()
+            verify.summary = account.checkHint()
         }
         screen.addPreference(emailField.apply {
             key = "ex_email"
             title = "1. Почта ExManga"
             setDefaultValue("")
             setOnPreferenceChangeListener { _, value ->
-                signOut()
-                loginEmail = value.toString().trim()
-                if (loginEmail.isNotEmpty()) loginStatus = "Введите пароль для входа"
+                account.setEmail(value.toString())
                 refresh()
                 false
             }
@@ -329,42 +291,37 @@ class ExManga : HttpSource(), ConfigurableSource {
         screen.addPreference(passwordField.apply {
             key = "ex_password"
             dialogTitle = "Войти в ExManga"
-            dialogMessage = "Kuchie показывает вводимый пароль. При подтверждении он отправится на exmanga.org. Расширение его не сохраняет."
+            dialogMessage = "Kuchie показывает пароль при вводе. Он отправится на exmanga.org и не сохранится. " +
+                "Сеанс сохраняется, если включено «Запоминать вход ExManga»."
             setDefaultValue("")
             setOnPreferenceChangeListener { _, value ->
-                val email = loginEmail
-                val password = value as String
-                when {
-                    !enabled -> loginStatus = "Включите «Подключить ExManga»"
-                    email.isBlank() -> loginStatus = "Сначала укажите почту ExManga"
-                    password.isEmpty() -> loginStatus = "Введите пароль"
-                    else -> {
-                        val ticket = generation.incrementAndGet()
-                        session = null
-                        val token = runCatching { authenticate(email, password) }.getOrNull()
-                        if (ticket == generation.get() && enabled) {
-                            session = token
-                            loginStatus = if (token != null) "Вход выполнен" else "Ошибка входа. Проверьте почту, пароль и сеть"
-                        }
-                    }
-                }
+                account.login(value as String)
+                refresh()
+                false
+            }
+        })
+        verify.key = "ex_check"
+        verify.title = "Проверить вход ExManga"
+        verify.setDefaultValue(false)
+        verify.setOnPreferenceChangeListener { _, _ ->
+            account.checkLogin()
+            refresh()
+            false
+        }
+        screen.addPreference(verify)
+        screen.addPreference(CheckBoxPreference(ctx).apply {
+            key = "ex_logout"
+            title = "Выйти из ExManga"
+            summary = "Удалить сеанс на этом устройстве. Вход в ReManga останется."
+            setDefaultValue(false)
+            setOnPreferenceChangeListener { _, _ ->
+                account.signOut()
                 refresh()
                 false
             }
         })
         refresh()
         return ::refresh
-    }
-
-    private fun authenticate(email: String, password: String): String? {
-        val body = JSONObject().put("email", email).put("password", password)
-        val data = ex("$EX/auth/login", body)
-        val token = when (data) {
-            is String -> data
-            is JSONObject -> data.text("token").ifEmpty { data.text("accessToken") }
-            else -> null
-        }
-        return token?.trim()?.takeIf { it.isNotBlank() }
     }
 
     private fun login(ctx: Context) {
@@ -376,15 +333,11 @@ class ExManga : HttpSource(), ConfigurableSource {
                 val address = email.text.toString().trim()
                 val password = pass.text.toString()
                 pass.setText("")
-                val ticket = generation.incrementAndGet()
                 val app = ctx.applicationContext
                 kotlin.concurrent.thread {
-                    val jwt = runCatching { authenticate(address, password) }.getOrNull()
+                    val ok = account.login(password, address, persist = false)
                     android.os.Handler(android.os.Looper.getMainLooper()).post {
-                        if (ticket == generation.get() && enabled) {
-                            session = jwt
-                            Toast.makeText(app, if (jwt == null) "Не удалось войти в ExManga" else "Вход выполнен", Toast.LENGTH_LONG).show()
-                        }
+                        Toast.makeText(app, if (ok) "Вход выполнен" else "Не удалось войти в ExManga", Toast.LENGTH_LONG).show()
                     }
                 }
             }.show()

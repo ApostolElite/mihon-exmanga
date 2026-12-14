@@ -48,6 +48,29 @@ class KuchieTest {
             """.formatted(key, value, key));
     }
 
+    private static JsonNode action(String apk, String key) throws Exception {
+        var result = invoke(apk, """
+            {"method":"setPreferenceManga","preferences":[
+                {"key":"%s","checkBoxPreference":{"value":true}},
+                {"key":"__mangayomi_bridge_context__","changedPreferenceKey":"%s"}]}
+            """.formatted(key, key));
+        if (pref(result, key).at("/checkBoxPreference/value").asBoolean(true))
+            throw new AssertionError("Action remained checked");
+        assertPrivate(result);
+        return result;
+    }
+
+    private static void assertPrivate(JsonNode settings) {
+        String data = settings.toString();
+        if (data.contains("fixture-session") || data.contains("test-only") || data.contains("demo@example.invalid")
+            || data.contains("profile-name") || !pref(settings,"ex_password").at("/editTextPreference/value").asText().isEmpty())
+            throw new AssertionError("Sensitive data in settings");
+    }
+
+    private static final String SETTINGS = "{\"method\":\"preferencesManga\"}";
+    private static int profileChecks;
+    private static int profileCode = 200;
+    private static boolean rejectHistory;
     private static boolean authenticated;
     private static int expiredRequests;
     private static int checks;
@@ -63,6 +86,81 @@ class KuchieTest {
     private static void browserLogin(NetworkHelper network, String name, String value) {
         network.getCookieJar().addCookie(new Cookie.Builder().name(name).value(value)
             .domain("remanga.org").path("/").build());
+    }
+
+    private static void signIn(String apk) throws Exception {
+        assertPrivate(change(apk, "ex_email", "demo@example.invalid"));
+        var result = change(apk, "ex_password", "test-only");
+        assertPrivate(result);
+        if (!result.toString().contains("Вход выполнен") || result.toString().contains("не удалось"))
+            throw new AssertionError("ExManga sign-in or storage failed");
+    }
+
+    // Each phase runs in a new process. No session or preference objects are shared.
+    private static void testRestart(String apk, String phase) throws Exception {
+        var start = invoke(apk, SETTINGS);
+        assertPrivate(start);
+        if (profileChecks != 0) throw new AssertionError("Rendering settings made a network request");
+        switch (phase) {
+            case "restore" -> {
+                if (!start.toString().contains("Сеанс восстановлен") || start.toString().contains("Вы вошли в ExManga"))
+                    throw new AssertionError("Restored login should need verification");
+                invoke(apk, LIST);
+                invoke(apk, LIST);
+                if (profileChecks != 1 || !authenticated) throw new AssertionError("Automatic verification");
+                var checked = action(apk, "ex_check");
+                if (!checked.toString().contains("Вход подтверждён сервером ExManga") || profileChecks != 2)
+                    throw new AssertionError("Manual check");
+                if (!pref(checked, "ex_check").at("/checkBoxPreference/summary").asText().contains("МСК"))
+                    throw new AssertionError("Missing check time");
+                rejectHistory = true;
+                invoke(apk, LIST);
+                rejectHistory = false;
+                invoke(apk, LIST);
+                if (!authenticated || profileChecks != 3) throw new AssertionError("History rejection logged out a valid user");
+                for (int failure : new int[]{503, -1, -2}) {
+                    profileCode = failure;
+                    if (!action(apk, "ex_check").toString().contains("Не удалось проверить"))
+                        throw new AssertionError("Unavailable profile");
+                    invoke(apk, LIST);
+                    if (!authenticated) throw new AssertionError("Lost session on temporary error");
+                }
+            }
+            case "expire" -> {
+                profileCode = 401;
+                if (!action(apk, "ex_check").toString().contains("истёк") || profileChecks != 1)
+                    throw new AssertionError("Expired login not cleared");
+                invoke(apk, LIST);
+                if (authenticated) throw new AssertionError("Rejected session used");
+            }
+            case "forget" -> {
+                invoke(apk, LIST);
+                if (authenticated || profileChecks != 0) throw new AssertionError("Expired login restored");
+                signIn(apk);
+                profileCode = -3;
+                if (!action(apk, "ex_check").toString().contains("истёк")) throw new AssertionError("JSON 401");
+                signIn(apk);
+                var loggedOut = action(apk, "ex_logout");
+                if (!loggedOut.toString().contains("Вы вышли") || !pref(loggedOut,"ex").at("/switchPreferenceCompat/value").asBoolean())
+                    throw new AssertionError("Logout disabled source");
+                invoke(apk, LIST);
+                if (authenticated) throw new AssertionError("Session survived explicit logout");
+                signIn(apk);
+                toggle(apk, "ex_remember", false);
+                invoke(apk, LIST);
+                if (!authenticated) throw new AssertionError("Opt-out should keep in-memory session");
+            }
+            case "guest" -> {
+                invoke(apk, LIST);
+                if (authenticated || profileChecks != 0 || pref(start, "ex_remember").at("/switchPreferenceCompat/value").asBoolean())
+                    throw new AssertionError("Memory-only login persisted");
+                int before = profileChecks;
+                if (!action(apk, "ex_check").toString().contains("Нет активного") || before != profileChecks)
+                    throw new AssertionError("Guest check");
+            }
+            default -> throw new AssertionError(phase);
+        }
+        System.out.println("Kuchie restart test passed " + phase);
     }
 
     private static void testReManga(NetworkHelper network, String apk) throws Exception {
@@ -240,14 +338,37 @@ class KuchieTest {
             boolean member = "Bearer demo+browser".equals(auth);
             boolean expired = "Bearer expired".equals(auth);
             if (request.url().host().equals("exmanga.org")) {
+                if (request.header("Cookie") != null) throw new AssertionError("Unexpected cookies");
                 if (auth != null && !"Bearer fixture-session".equals(auth))
                     throw new AssertionError("Wrong service credentials");
                 authenticated = auth != null;
+                if (path.equals("/api/auth")) {
+                    if (!authenticated || !"4.3.0".equals(request.header("version")))
+                        throw new AssertionError("Profile request");
+                    profileChecks++;
+                    if (profileCode == -1) throw new IOException("Network unavailable");
+                    String reply = switch (profileCode) {
+                        case 200 -> """
+                            {"success":true,"data":{"id":7,"username":"profile-name","email":"demo@example.invalid"}}
+                            """;
+                        case -2 -> """
+                            {"success":true,"data":{}}
+                            """;
+                        case -3 -> """
+                            {"success":false,"statusCode":401}
+                            """;
+                        default -> "{}";
+                    };
+                    return new Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
+                        .code(profileCode > 0 ? profileCode : 200).message("mock")
+                        .body(ResponseBody.create(reply, MediaType.get("application/json"))).build();
+                }
             } else if (auth != null && !member && !expired) {
                 throw new AssertionError("Unexpected authorization on ReManga");
             }
             if (expired) expiredRequests++;
-            boolean restricted = expired || path.equals("/api/v2/titles/restricted/");
+            boolean restricted = expired || path.equals("/api/v2/titles/restricted/")
+                || (rejectHistory && path.equals("/api/manga/history"));
             String body;
             if (restricted) {
                 body = "{}";
@@ -282,6 +403,10 @@ class KuchieTest {
         field.set(network, LazyKt.lazyOf(client));
 
         String apk = Base64.getEncoder().encodeToString(Files.readAllBytes(Path.of(args[0])));
+        if (args.length > 2) {
+            testRestart(apk, args[2]);
+            return;
+        }
         var chapters = invoke(apk, """
             {"method":"getChapterList","mangaData":{"url":"/manga/demo","title":"Demo"}}
             """);
@@ -347,6 +472,7 @@ class KuchieTest {
         }
         invoke(apk, read);
         if (authenticated) throw new AssertionError("Session survived logout");
+        signIn(apk);
         System.out.println("Kuchie APK tests passed");
     }
 }

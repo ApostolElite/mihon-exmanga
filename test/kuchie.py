@@ -20,7 +20,12 @@ if hashlib.sha256(jar.read_bytes()).hexdigest() != expected:
     sys.exit(f"Invalid Kuchie runtime checksum: {jar}")
 
 with tempfile.TemporaryDirectory() as home:
-    subprocess.run([
-        "java", f"-Duser.home={home}", "-cp", jar,
-        root / "test/KuchieTest.java", apk, home,
-    ], cwd=home, check=True, timeout=60)
+    for phase in ("", "restore", "expire", "forget", "guest"):
+        subprocess.run([
+            "java", f"-Duser.home={home}", f"-Dsuwayomi.tachidesk.config.server.rootDir={home}",
+            "-cp", jar, root / "test/KuchieTest.java", apk, home, *([phase] if phase else []),
+        ], cwd=home, check=True, timeout=60)
+        for settings in Path(home).rglob("*.xml"):
+            data = settings.read_bytes()
+            if any(raw in data for raw in (b"fixture-session", b"test-only", b"demo@example.invalid")):
+                sys.exit("Unprotected login information in runtime settings")
