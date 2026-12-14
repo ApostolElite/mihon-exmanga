@@ -26,6 +26,16 @@ class KuchieTest {
         return json.valueToTree(invocation.getResult());
     }
 
+    private static JsonNode change(String apk, String key, String value) throws Exception {
+        return invoke(apk, """
+            {"method":"setPreferenceManga","preferences":[
+                {"key":"%s","editTextPreference":{"value":"%s","text":"%s"}},
+                {"key":"__mangayomi_bridge_context__","changedPreferenceKey":"%s"}]}
+            """.formatted(key, value, value, key));
+    }
+
+    private static boolean authenticated;
+
     private static String fixture(HttpUrl url) throws IOException {
         if (url.host().equals("exmanga.org")) {
             return switch (url.encodedPath()) {
@@ -80,6 +90,28 @@ class KuchieTest {
         MainKt.initApplication(args[1]);
         NetworkHelper network = InjektKt.getInjekt().getInstance(NetworkHelper.class);
         var client = network.getClient().newBuilder().addInterceptor(chain -> {
+            Request request = chain.request();
+            if (request.url().toString().equals("https://exmanga.org/api/auth/login")) {
+                if (!request.method().equals("POST") || request.header("Authorization") != null)
+                    throw new AssertionError("Invalid login request");
+                var buffer = new okio.Buffer();
+                request.body().writeTo(buffer);
+                var input = json.readTree(buffer.readUtf8());
+                if (!"demo@example.invalid".equals(input.path("email").asText()))
+                    throw new AssertionError("Email missing");
+                boolean valid = "test-only".equals(input.path("password").asText());
+                String reply = valid ? """
+                    {"success":true,"data":"fixture-session"}
+                    """ : "{}";
+                return new Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
+                    .code(valid ? 200 : 401).message("mock")
+                    .body(ResponseBody.create(reply, MediaType.get("application/json"))).build();
+            }
+            if (request.url().host().equals("exmanga.org")) {
+                authenticated = "Bearer fixture-session".equals(request.header("Authorization"));
+            } else if (request.header("Authorization") != null) {
+                throw new AssertionError("Unexpected authorization on ReManga");
+            }
             boolean restricted = chain.request().url().encodedPath().equals("/api/v2/titles/restricted/");
             String body = restricted ? "{}" : fixture(chain.request().url());
             return new Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
@@ -116,7 +148,7 @@ class KuchieTest {
         var preferences = invoke(apk, """
             {"method":"preferencesManga"}
             """);
-        if (preferences.size() != 2 || !"all".equals(preferences.at("/0/key").asText())
+        if (preferences.size() != 4 || !"all".equals(preferences.at("/0/key").asText())
             || !"ex".equals(preferences.at("/1/key").asText())
             || !preferences.at("/1/switchPreferenceCompat/value").asBoolean())
             throw new AssertionError(preferences);
@@ -126,6 +158,35 @@ class KuchieTest {
                 {"key":"__mangayomi_bridge_context__","changedPreferenceKey":"all"}]}
             """);
         if (!changed.at("/0/switchPreferenceCompat/value").asBoolean()) throw new AssertionError(changed);
+        change(apk, "ex_email", "demo@example.invalid");
+        var bad = change(apk, "ex_password", "incorrect");
+        if (bad.toString().contains("incorrect") || !bad.toString().contains("Ошибка входа"))
+            throw new AssertionError("Failed login handling");
+        var ok = change(apk, "ex_password", "test-only");
+        if (!ok.toString().contains("Вход выполнен")) throw new AssertionError("Login failed");
+        var saved = invoke(apk, "{\"method\":\"preferencesManga\"}");
+        for (var snapshot : new JsonNode[]{ok, saved}) {
+            if (snapshot.toString().contains("test-only") || snapshot.toString().contains("fixture-session")
+                || !snapshot.at("/3/editTextPreference/value").asText().isEmpty())
+                throw new AssertionError("Sensitive data in preferences");
+        }
+        String read = """
+            {"method":"getPageList","chapterData":{"url":"%s","name":"Extra"}}
+            """.formatted(extra);
+        invoke(apk, read);
+        if (!authenticated) throw new AssertionError("Missing session on chapter");
+        invoke(apk, """
+            {"method":"getPageList","chapterData":{"url":"/manga/demo/123","name":"Demo"}}
+            """);
+        for (boolean enabled : new boolean[]{false, true}) {
+            invoke(apk, """
+                {"method":"setPreferenceManga","preferences":[
+                    {"key":"ex","switchPreferenceCompat":{"value":%s}},
+                    {"key":"__mangayomi_bridge_context__","changedPreferenceKey":"ex"}]}
+                """.formatted(enabled));
+        }
+        invoke(apk, read);
+        if (authenticated) throw new AssertionError("Session survived logout");
         System.out.println("Kuchie APK tests passed");
     }
 }

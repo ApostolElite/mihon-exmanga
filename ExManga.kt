@@ -7,6 +7,7 @@ import android.text.InputType
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.Toast
+import androidx.preference.EditTextPreference
 import androidx.preference.Preference
 import androidx.preference.PreferenceScreen
 import androidx.preference.SwitchPreferenceCompat
@@ -44,6 +45,24 @@ class ExManga : HttpSource(), ConfigurableSource {
     private val generation = AtomicLong()
     @Volatile private var session: String? = null
 
+    @Volatile private var loginEmail = ""
+    @Volatile private var loginStatus = "Сначала укажите почту ExManga"
+
+    private fun signOut() {
+        generation.incrementAndGet()
+        session = null
+        loginEmail = ""
+        loginStatus = "Сначала укажите почту ExManga"
+    }
+
+    private fun needsLogin(previous: String?): Nothing {
+        if (previous != null && previous == session) {
+            session = null
+            loginStatus = "Сессия истекла. Войдите снова"
+        }
+        throw IOException("Войдите в ExManga в настройках источника")
+    }
+
     override fun headersBuilder() = super.headersBuilder().set("Referer", "$SITE/")
     override fun getMangaUrl(manga: SManga) = baseUrl + manga.url
     override fun getChapterUrl(chapter: SChapter) = baseUrl + chapter.url
@@ -74,13 +93,14 @@ class ExManga : HttpSource(), ConfigurableSource {
         if (!enabled) throw IOException("Включите ExManga в настройках источника")
         require(url.startsWith("$EX/") && url.toHttpUrl().host == "exmanga.org")
         val req = Request.Builder().url(url).header("version","4.3.0")
+        val current = if (login == null) session else null
         if (login != null) req.post(login.toString().toRequestBody("application/json".toMediaType()))
-        else session?.let { req.header("Authorization", "Bearer $it") }
+        else current?.let { req.header("Authorization", "Bearer $it") }
         return external.newCall(req.build()).execute().use {
-            if (it.code == 401) throw IOException("Для чтения требуется вход в ExManga")
+            if (it.code == 401) needsLogin(current)
             if (!it.isSuccessful) throw IOException("ExManga: HTTP ${it.code}")
             val body = JSONObject(it.body!!.string())
-            if (body.optInt("statusCode") == 401) throw IOException("Для чтения требуется вход в ExManga")
+            if (body.optInt("statusCode") == 401) needsLogin(current)
             if (!body.optBoolean("success")) throw IOException("ExManga: запрос отклонён. Проверьте вход")
             body.get("data")
         }
@@ -188,7 +208,7 @@ class ExManga : HttpSource(), ConfigurableSource {
                 setDefaultValue(k == "ex")
                 setOnPreferenceChangeListener { _, v ->
                     prefs.edit().putBoolean(k,v as Boolean).apply()
-                    if (k == "ex" && !v) { generation.incrementAndGet(); session = null }
+                    if (k == "ex" && !v) signOut()
                     true
                 }
             })
@@ -196,7 +216,10 @@ class ExManga : HttpSource(), ConfigurableSource {
         toggle("all","Все ветки перевода","По умолчанию используется подписка или первая ветка. Обновите список глав после изменения.")
         toggle("ex","Подключить ExManga","Передаёт exmanga.org идентификаторы тайтлов и запрошенных глав. Купленные главы не выгружаются.")
         // Kuchie supplies an Application, with no Activity to host Android dialogs.
-        if (ctx is Application) return
+        if (ctx is Application) {
+            setupKuchieLogin(screen)
+            return
+        }
         screen.addPreference(Preference(ctx).apply {
             title = "Войти в ExManga"
             summary = "Только для этой сессии Mihon. Используйте отдельный аккаунт ExManga."
@@ -208,12 +231,69 @@ class ExManga : HttpSource(), ConfigurableSource {
         screen.addPreference(Preference(ctx).apply {
             title = "Выйти из ExManga"
             setOnPreferenceClickListener {
-                generation.incrementAndGet()
-                session = null
+                signOut()
                 Toast.makeText(ctx,"Сессия очищена",Toast.LENGTH_SHORT).show()
                 true
             }
         })
+    }
+
+    // Kuchie sends changes through setPreferenceManga. Returning false keeps the
+    // input out of SharedPreferences and the preference snapshot sent to iOS.
+    private fun setupKuchieLogin(screen: PreferenceScreen) {
+        val ctx = screen.context
+        screen.addPreference(EditTextPreference(ctx).apply {
+            key = "ex_email"
+            title = "Почта ExManga"
+            summary = if (loginEmail.isEmpty()) "Только для текущего сеанса" else loginEmail
+            setDefaultValue("")
+            setOnPreferenceChangeListener { _, value ->
+                signOut()
+                loginEmail = value.toString().trim()
+                if (loginEmail.isNotEmpty()) loginStatus = "Введите пароль для входа"
+                summary = loginEmail.ifEmpty { "Только для текущего сеанса" }
+                false
+            }
+        })
+        screen.addPreference(EditTextPreference(ctx).apply {
+            key = "ex_password"
+            title = "Пароль ExManga"
+            summary = loginStatus
+            dialogTitle = "Войти в ExManga"
+            dialogMessage = "Kuchie показывает вводимый пароль. При подтверждении он отправится на exmanga.org. Расширение его не сохраняет."
+            setDefaultValue("")
+            setOnPreferenceChangeListener { _, value ->
+                val email = loginEmail
+                val password = value as String
+                when {
+                    !enabled -> loginStatus = "Включите «Подключить ExManga»"
+                    email.isBlank() -> loginStatus = "Сначала укажите почту ExManga"
+                    password.isEmpty() -> loginStatus = "Введите пароль"
+                    else -> {
+                        val ticket = generation.incrementAndGet()
+                        session = null
+                        val token = runCatching { authenticate(email, password) }.getOrNull()
+                        if (ticket == generation.get() && enabled) {
+                            session = token
+                            loginStatus = if (token != null) "Вход выполнен" else "Ошибка входа. Проверьте почту, пароль и сеть"
+                        }
+                    }
+                }
+                summary = loginStatus
+                false
+            }
+        })
+    }
+
+    private fun authenticate(email: String, password: String): String? {
+        val body = JSONObject().put("email", email).put("password", password)
+        val data = ex("$EX/auth/login", body)
+        val token = when (data) {
+            is String -> data
+            is JSONObject -> data.text("token").ifEmpty { data.text("accessToken") }
+            else -> null
+        }
+        return token?.trim()?.takeIf { it.isNotBlank() }
     }
 
     private fun login(ctx: Context) {
@@ -222,12 +302,13 @@ class ExManga : HttpSource(), ConfigurableSource {
         val form = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL; addView(email); addView(pass) }
         AlertDialog.Builder(ctx).setTitle("Вход на exmanga.org").setView(form)
             .setNegativeButton("Отмена",null).setPositiveButton("Войти") { _,_ ->
-                val body = JSONObject().put("email",email.text.toString().trim()).put("password",pass.text.toString())
+                val address = email.text.toString().trim()
+                val password = pass.text.toString()
                 pass.setText("")
                 val ticket = generation.incrementAndGet()
                 val app = ctx.applicationContext
                 kotlin.concurrent.thread {
-                    val jwt = runCatching { ex("$EX/auth/login",body) as String }.getOrNull()?.takeIf { it.isNotBlank() }
+                    val jwt = runCatching { authenticate(address, password) }.getOrNull()
                     android.os.Handler(android.os.Looper.getMainLooper()).post {
                         if (ticket == generation.get() && enabled) {
                             session = jwt
