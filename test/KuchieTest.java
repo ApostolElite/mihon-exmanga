@@ -203,6 +203,9 @@ class KuchieTest {
         if (invoke(apk, LIST).size() != 2) throw new AssertionError("Browser logout");
     }
 
+    private static int paidLoads;
+    private static boolean newlyFree;
+
     private static void testPaid(String apk, JsonNode preferences) throws Exception {
         String list = LIST.replace("demo", "paid");
         String details = list.replace("getChapterList", "getDetailsManga");
@@ -211,17 +214,41 @@ class KuchieTest {
             || !data.at("/1/name").asText().contains("[ExManga]")
             || data.at("/2/name").asText().contains("платно")) throw new AssertionError(data);
         var desc = invoke(apk, details).path("description").asText();
+        if (paidLoads != 1 || !desc.contains("2 из 4") || !desc.contains("**ExManga** +1")
+            || !desc.contains("20 монет") || desc.split("data:image/png;base64,").length != 5)
+            throw new AssertionError("Summary or paired request failed");
         if (!desc.contains("Купить главу 41](https://remanga.org/manga/paid/457)")
-            || !desc.contains("Купить главу 40](https://remanga.org/manga/paid/456)")
-            || desc.contains("/455") || !desc.contains("Настройки") || !desc.endsWith("Описание"))
+            || !desc.contains("[40](https://remanga.org/manga/paid/456)")
+            || desc.contains("/paid/455") || !desc.contains("Настройки") || !desc.endsWith("Описание"))
             throw new AssertionError(desc);
         if (!invoke(apk, """
             {"method":"getChapterUrl","chapterData":{"url":"/manga/paid/456#exmanga","name":"Extra"}}
             """).asText().equals("https://remanga.org/manga/paid/456")) throw new AssertionError("Website URL");
+        // ID stability follows Kuchie _stableLocator. Switch to a free ReManga
+        // chapter, then back, without changing the persistent part of the URL.
+        String extra = data.at("/1/url").asText();
+        if (!extra.startsWith("/manga/paid/456|mangayomi-memo|")) throw new AssertionError(extra);
+        var pageCall = """
+            {"method":"getPageList","chapterData":{"url":"%s","name":"Chapter 40"}}
+            """;
+        for (String id : new String[]{extra, "/manga/paid/456#exmanga", "/manga/paid/456#exmanga:456"}) {
+            if (!invoke(apk, pageCall.formatted(id)).at("/0/imageUrl").asText().endsWith("/extra.jpg"))
+                throw new AssertionError("ExManga routing");
+        }
+        newlyFree = true;
+        String free = invoke(apk, list).at("/1/url").asText();
+        if (!free.equals(extra.substring(0, extra.indexOf('|'))) ||
+            !invoke(apk, pageCall.formatted(free)).at("/0/imageUrl").asText().endsWith("/free.jpg"))
+            throw new AssertionError("Source transition");
+        newlyFree = false;
+        if (!invoke(apk, list).at("/1/url").asText().equals(extra) || paidLoads != 3)
+            throw new AssertionError("Manual refresh was cached");
+        toggle(apk, "card_summary", false);
         toggle(apk, "buy_links", false);
         toggle(apk, "card_help", false);
         if (!invoke(apk, details).path("description").asText().equals("Описание"))
             throw new AssertionError("Disabled card links");
+        toggle(apk, "card_summary", true);
         toggle(apk, "buy_links", true);
         toggle(apk, "card_help", true);
         toggle(apk, "ex_date", false);
@@ -282,17 +309,23 @@ class KuchieTest {
                 {"dir":"demo","branches":[{"id":42}]}
                 """;
             case "/api/v2/titles/chapters/" -> {
-                if ("99".equals(url.queryParameter("branch_id"))) yield """
+                if ("99".equals(url.queryParameter("branch_id"))) {
+                    paidLoads++;
+                    yield """
                     {"results":[{"id":457,"chapter":"41","is_paid":true,"price":"20.00","pub_date":"2099-12-22T00:00:00"},
-                                {"id":456,"chapter":"40","is_paid":true,"purchase_type":1,"pub_date":"2099-12-15T00:00:00"},
+                                {"id":456,"chapter":"40","is_paid":%s,"purchase_type":1,"pub_date":"2099-12-15T00:00:00"},
                                 {"id":455,"chapter":"39","is_paid":true,"is_bought":true,"price":"20.00"},
                                 {"id":454,"chapter":"38","is_paid":false}]}
-                    """;
+                    """.formatted(!newlyFree);
+                }
                 if (!"42".equals(url.queryParameter("branch_id"))) throw new IOException("Wrong branch");
                 yield """
                     {"results":[{"id":123,"chapter":"2.5","is_paid":false}],"next":null}
                     """;
             }
+            case "/api/v2/titles/chapters/456/" -> newlyFree
+                ? "{\"pages\":[{\"link\":\"https://img.reimg.org/free.jpg\"}]}"
+                : "{\"is_paid\":true}";
             case "/api/v2/titles/chapters/123/" -> """
                 {"pages":[[{"link":"https://img.reimg.org/demo.jpg"}]]}
                 """;

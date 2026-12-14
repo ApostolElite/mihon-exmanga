@@ -76,12 +76,35 @@ fun main(args: Array<String>) {
         {"id":40,"tome":1,"chapter":"40","is_paid":true,"is_bought":true}
     ]}""") }) { JSONArray("""[{"id":85,"tome":1,"chapter":"41.0"},{"id":86,"tome":1,"chapter":"40"}]""") }
     val rows = same.entries(title, false, true)
-    check(rows.size == 2 && rows.first().suffix == "#exmanga:85" && rows.last().suffix == "")
+    check(rows.size == 2 && rows.first().exId == 85L && rows.last().exId == null)
     check(rows.first().label(PaidView.BOTH, true, now).contains("[ост. 1 дн 2 ч]"))
     check(rows.first().label(PaidView.BOTH, false, now) == "Глава 41 [ExManga]")
     val card = cardDescription("Сюжет", "a(b)", rows, true, false)!!
-    check(card.contains("Купить главу 41](https://remanga.org/manga/a%28b%29/41)") && !card.contains("/85"))
+    check(card.contains("Купить главу 41](https://remanga.org/manga/a%28b%29/41)") && !card.contains("a%28b%29/85"))
     check(!card.contains("Купить главу 40") && card.endsWith("Сюжет"))
+    check(card.contains("1 из 2") && card.contains("**ExManga** +1"))
+    check(card.contains("20 монет") && !card.contains("бесплатно"))
+    val public = rows.map { it.copy(exId = null) }
+    val summary = cardDescription(null, "a", public, false, false, now = now)!!
+    check(summary.contains("Глава 41 бесплатно **16 декабря**") && summary.contains("**ExManga** +0"))
+    check(public.first().label(PaidView.BOTH, true, now).endsWith(" · 20 монет"))
+    val future = public.first().copy(paywall = Paywall(timestamp("2027-01-26"), true, "22"))
+    check(future.label(PaidView.BOTH, true, now).startsWith("Глава 41\n[платно до 26.01.2027]\n"))
+    check(future.paywall?.cost() == "22 монеты")
+    check(Paywall(null, true, "11").cost() == "11 монет")
+    check(Paywall(null, true, "21").cost() == "21 монета")
+    check(Paywall(null, true, "1.5").cost() == "1,5 монеты")
+    val failed = cardDescription(null, "a", public, false, false, exFailed = true, now = now)!!
+    check("ExManga недоступен" in failed && "+0" !in failed.substringAfter("из 2").substringBefore("\n"))
+    check("ExManga" !in cardDescription(null, "a", public, false, false, useEx = false, now = now)!!)
+    val many = (1L..500L).map { future.copy(id = it, number = it.toString()) }
+    val limited = cardDescription("Сюжет", "a", many, true, false, now = now)!!
+    check(limited.length < 16000 && limited.contains("/a/main)") && limited.endsWith("Сюжет"))
+    var errors = 0
+    offline.entries(title, false, true) { errors++ }
+    malformed.entries(title, false, true) { errors++ }
+    reader.entries(title, false, true) { errors++ }
+    check(errors == 2)
     val purchased = Reader({ JSONObject("""{"is_paid":true,"is_bought":true,
         "pages":[{"link":"https://img.reimg.org/member.jpg"}]}""") }) { url ->
         check(url == "$EX/chapter?id=85")

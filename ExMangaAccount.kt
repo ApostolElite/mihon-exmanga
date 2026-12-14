@@ -32,7 +32,7 @@ internal class ExMangaAccount(
     private val profileHttp = http.newBuilder().callTimeout(6, TimeUnit.SECONDS).build()
     private val enabled get() = prefs.getBoolean("ex", true)
     private val remember get() = prefs.getBoolean(REMEMBER_EX, true)
-    private class Session(val token: String)
+    private class Session(val token: String) { val identity = Any() }
     @Volatile private var session: Session? = null
     private var revision = 0L
     private var checkOnUse = false
@@ -58,6 +58,7 @@ internal class ExMangaAccount(
         } else store.clear()
     }
 
+    val cacheIdentity get() = session?.identity
     val hasSession get() = session != null
 
     @Synchronized fun status(): String {
@@ -78,7 +79,7 @@ internal class ExMangaAccount(
     }
 
     @Synchronized fun loginTitle() = when {
-        confirmed -> "✓ Вы вошли в ExManga"
+        confirmed -> "Вы вошли в ExManga"
         session != null -> "Сеанс ExManga · нужна проверка"
         else -> "2. Пароль ExManga и вход"
     }

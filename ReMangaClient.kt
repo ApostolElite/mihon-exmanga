@@ -62,6 +62,10 @@ internal class ReMangaClient(
         return check.state.takeIf { check.fingerprint.contentEquals(fingerprint(token)) }
     }
 
+    // A snapshot must never cross WebView login, rejection or logout.
+    fun cacheIdentity() = browserToken()?.takeUnless { state(it) == State.REJECTED }
+        ?.let { fingerprint(it).toList() }
+
     fun resetCheck() { last = null }
 
     fun status(): String {

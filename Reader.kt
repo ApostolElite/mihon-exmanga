@@ -23,13 +23,16 @@ internal fun cover(raw: String): String? = when {
     else -> "$SITE/media/$raw"
 }
 
+private val pricePattern = Regex("[0-9]{1,8}([.][0-9]{1,2})?")
 private fun JSONObject.paywall(): Paywall? {
     if (!optBoolean("is_paid") || optBoolean("is_bought")) return null
-    return Paywall(timestamp(text("pub_date")), optDouble("price", 0.0) > 0.0 || optInt("purchase_type") == 1)
+    val price = text("price").takeIf { it.matches(pricePattern) }
+        ?.toBigDecimalOrNull()?.takeIf { it.signum() > 0 }?.stripTrailingZeros()?.toPlainString()
+    return Paywall(timestamp(text("pub_date")), price != null || optInt("purchase_type") == 1, price)
 }
 
 internal class Reader(val re: (String) -> JSONObject, val ex: (String) -> Any) {
-    fun entries(title: JSONObject, all: Boolean, useEx: Boolean, preview: Boolean = false): List<Entry> {
+    fun entries(title: JSONObject, all: Boolean, useEx: Boolean, onExError: () -> Unit = {}): List<Entry> {
         val branches = title.optJSONArray("branches").objects()
         val primary = branches.find { it.optBoolean("subscribed") } ?: branches.firstOrNull()
         if (primary == null && !useEx) throw IOException("Нет доступных веток перевода")
@@ -51,11 +54,7 @@ internal class Reader(val re: (String) -> JSONObject, val ex: (String) -> Any) {
                     result[id] = Entry(id, num, row.text("name"), team.ifBlank { "Ветка $branchId" },
                         timestamp(row.text("upload_date")) ?: 0L, row.text("tome"), row.paywall())
                 }
-                // Kuchie requests the description separately. Avoid reloading an entire
-                // back catalogue for the purchase shortcuts in a series description.
                 if (rows.isEmpty() || data.isNull("next")) break
-                if (preview && (rows.none { result[it.getLong("id")]?.paywall?.canBuy == true } ||
-                    result.values.count { it.paywall?.canBuy == true } >= 120)) break
                 val next = data.text("next")
                 page = next.toIntOrNull() ?: SITE.toHttpUrl().resolve(next)?.queryParameter("page")?.toIntOrNull()
                     ?: throw IOException("Неизвестный формат следующей страницы ReManga")
@@ -67,9 +66,11 @@ internal class Reader(val re: (String) -> JSONObject, val ex: (String) -> Any) {
                 ex(url.toString()) as? JSONArray ?: throw IOException("ExManga: неверный формат списка глав")
             } catch (e: IOException) {
                 if (result.isEmpty()) throw e
+                onExError()
                 null
             } catch (e: JSONException) {
                 if (result.isEmpty()) throw IOException("ExManga: не удалось прочитать список глав", e)
+                onExError()
                 null
             }
             // Preserve the ReManga ID, order, date and title on a match. Only use
@@ -132,7 +133,7 @@ internal class Reader(val re: (String) -> JSONObject, val ex: (String) -> Any) {
         val pages = if (data == null || locked != null) {
             if (exId == null || !useEx) {
                 val badge = locked?.badge(PaidView.DATE, System.currentTimeMillis()) ?: "[платно]"
-                val where = if (buyLinks && locked?.canBuy == true) "Описание → «Купить на ReManga»"
+                val where = if (buyLinks && locked?.canBuy == true) "Раскройте описание и нажмите «Купить»"
                     else "Откройте WebView в карточке и проверьте доступ на сайте"
                 throw IOException("ReManga $badge. $where. После покупки нажмите ⋯ → Обновить.")
             }

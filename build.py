@@ -1,5 +1,5 @@
 """Linux x86_64, Java 21, Python 3.10+ and curl. Dependencies verified before use."""
-import concurrent.futures, hashlib, json, os, shutil, subprocess, sys, zipfile
+import base64, concurrent.futures, hashlib, json, os, shutil, subprocess, sys, zipfile
 from pathlib import Path
 from xml.etree import ElementTree
 os.chdir(Path(__file__).resolve().parent)
@@ -27,8 +27,13 @@ for archive,member,file in [('extensions-lib.aar','classes.jar','api.jar'),('pre
 aapt=build/'aapt2'
 aapt.chmod(0o755)
 cp=':'.join([str(cache/k) for k in lock if k.endswith('.jar')]+['build/pref.jar','build/api.jar'])
+icons = build/'CardIcons.kt'
+icons.write_text('package eu.kanade.tachiyomi.extension.ru.exmanga\n' + ''.join(
+    f'internal const val ICON_{file.stem.upper()} = "{base64.b64encode(file.read_bytes()).decode()}"\n'
+    for file in sorted(Path('icon/card').glob('*.png'))
+))
 def kotlin(out,*src):
-    run('java','-cp',cp,'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler','-no-stdlib','-no-reflect','-jvm-target','1.8','-classpath',cp,*src,'-d',build/out)
+    run('java','-cp',cp,'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler','-no-stdlib','-no-reflect','-jvm-target','1.8','-classpath',cp,icons,*src,'-d',build/out)
 kotlin('checks.jar','Reader.kt','ChapterDisplay.kt','test/ReaderTest.kt','tools/Sign.kt')
 run('java','-cp',cp+':build/checks.jar','eu.kanade.tachiyomi.extension.ru.exmanga.ReaderTestKt',*sys.argv[1:])
 kotlin('source.jar','ExManga.kt','ExMangaAccount.kt','ExSessionStore.kt','Reader.kt','ChapterDisplay.kt','ReMangaClient.kt')

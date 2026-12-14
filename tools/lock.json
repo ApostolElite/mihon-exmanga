@@ -74,5 +74,13 @@
   "injekt-api.jar": [
     "62eae13a5bc2ce4c859ff1796bac68741b96870fa88fa5e5f1d9852429d51f96",
     "https://jitpack.io/com/github/null2264/injekt/injekt-api/4135455a2a/injekt-api-4135455a2a.jar"
+  ],
+  "kotlinx-serialization-core-jvm.jar": [
+    "f0adde45864144475385cf4aa7e0b7feb27f61fcf9472665ed98cc971b06b1eb",
+    "https://repo.maven.apache.org/maven2/org/jetbrains/kotlinx/kotlinx-serialization-core-jvm/1.7.3/kotlinx-serialization-core-jvm-1.7.3.jar"
+  ],
+  "kotlinx-serialization-json-jvm.jar": [
+    "b1e9138499ed8d20375edda3f2b1c95f3103a258eff6af9edc5ea07100f2b29c",
+    "https://repo.maven.apache.org/maven2/org/jetbrains/kotlinx/kotlinx-serialization-json-jvm/1.7.3/kotlinx-serialization-json-jvm-1.7.3.jar"
   ]
 }

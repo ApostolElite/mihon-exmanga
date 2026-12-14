@@ -37,7 +37,20 @@ internal enum class PaidView(val label: String) {
     HIDE("Скрыть недоступные главы"),
 }
 
-internal data class Paywall(val until: Long?, val canBuy: Boolean) {
+internal data class Paywall(val until: Long?, val canBuy: Boolean, val price: String? = null) {
+    fun cost(): String? {
+        val n = price ?: return null
+        val i = n.toIntOrNull()
+        val word = when {
+            i == null -> "монеты"
+            i % 100 in 11..14 -> "монет"
+            i % 10 == 1 -> "монета"
+            i % 10 in 2..4 -> "монеты"
+            else -> "монет"
+        }
+        return n.replace('.', ',') + " " + word
+    }
+
     fun badge(view: PaidView, now: Long): String {
         if (view == PaidView.MARK || view == PaidView.HIDE) return "[платно]"
         if (until == null) return "[платно · дата неизвестна]"
@@ -68,12 +81,6 @@ internal data class Entry(
     val volume: String = "", val paywall: Paywall? = null, val exId: Long? = null,
 ) {
     val external get() = exId != null
-    val suffix get() = when (exId) {
-        null -> ""
-        id -> "#exmanga"
-        else -> "#exmanga:$exId"
-    }
-
     fun label(view: PaidView, showExternalDate: Boolean, now: Long): String {
         val heading = if (number.isBlank()) "Глава (ID $id)" else "Глава $number"
         val badge = if (external && (!showExternalDate || view == PaidView.HIDE)) null else paywall?.badge(view, now)
@@ -81,42 +88,84 @@ internal data class Entry(
             append(heading)
             if (external) append(" [ExManga]")
             if (badge != null) {
-                append(if (external || heading.length + badge.substringBefore('\n').length > 32) "\n" else " ")
+                append(if (external || heading.length + badge.substringBefore('\n').length > 26) "\n" else " ")
                 append(badge)
+                if (!external && view == PaidView.BOTH && '\n' in badge) {
+                    paywall?.cost()?.let { append(" · ").append(it) }
+                }
             }
-            if (name.isNotBlank()) append(" ").append(name)
+            if (name.isNotBlank()) append(if (badge != null) "\n" else " ").append(name)
         }
     }
 }
 
 private val numericChapter = Regex("[0-9]+([.,][0-9]+)?")
-private const val SETTINGS_PATH = "Нажмите **ExManga** под названием тайтла. В каталоге нажмите **⋯ → Настройки**."
+private val russian = Locale.forLanguageTag("ru")
 
-/** Kuchie renders Markdown in the description, while chapter names are plain text. */
+/** All four PNGs together take less than 2.5 kB of Kuchie's 16,000 character limit. */
+private fun icon(data: String) = "![](data:image/png;base64,$data#20x20)  "
+
 internal fun cardDescription(
-    original: String?, dir: String, purchases: List<Entry>, showHelp: Boolean, all: Boolean,
+    original: String?, dir: String, entries: List<Entry>, showHelp: Boolean, all: Boolean,
+    showSummary: Boolean = true, showBuy: Boolean = true, useEx: Boolean = true,
+    exFailed: Boolean = false, reFailed: Boolean = false, now: Long = System.currentTimeMillis(),
 ): String? {
     val base = SITE + titlePath(dir).replace("(", "%28").replace(")", "%29")
     val text = StringBuilder()
-    if (showHelp) text.append("## ⚙ Настройки ExManga\n\n$SETTINGS_PATH\n\n")
-    val paid = purchases.filter { it.paywall?.canBuy == true }
-    if (paid.isNotEmpty()) {
-        text.append("## Купить на ReManga\n\n")
-        val duplicates = paid.groupingBy { it.number }.eachCount()
-        for (row in paid) {
-            val num = row.number.takeIf { it.matches(numericChapter) } ?: "№ ${row.id}"
-            val team = if (all || duplicates[row.number] != 1) " · " + row.group.filter {
-                it.isLetterOrDigit() || it in " .,-"
-            }.take(40) else ""
-            val link = "## [Купить главу $num$team]($base/${row.id})\n\n"
-            // Kuchie truncates descriptions at 16,000 characters. Never split a link.
-            if (text.length + link.length > 10_000) break
-            text.append(link)
-        }
-        text.append("[Все главы на сайте]($base/main) · Оплата на сайте. После покупки нажмите ⋯ → Обновить.\n\n")
-    } else if (purchases.any { it.paywall != null }) {
-        text.append("## [Условия доступа на ReManga]($base/main)\n\n")
+    fun line(image: String, content: String) {
+        text.append(icon(image)).append(content).append("\n\n")
     }
-    if (text.isNotEmpty() && !original.isNullOrBlank()) text.append("---\n\n")
-    return text.append(original.orEmpty()).toString().ifBlank { null }
+    val closed = entries.filter { it.paywall != null }
+    val next = closed.filter { !it.external && (it.paywall?.until ?: 0) > now }
+        .minByOrNull { it.paywall!!.until!! }
+    if (showSummary && !reFailed && entries.isNotEmpty()) {
+        val total = entries.count { !it.external || it.paywall != null }
+        val count = if (total == 0) "ReManga — нет глав" else "**ReManga** ${total - closed.size} из $total"
+        val ex = when {
+            !useEx -> ""
+            exFailed -> " · ExManga недоступен"
+            else -> " · **ExManga** +${entries.count { it.external }}"
+        }
+        line(ICON_BOOK, count + ex)
+        if (next != null && next.number.matches(numericChapter)) {
+            val end = Instant.ofEpochMilli(next.paywall!!.until!!).atZone(moscow)
+            val date = if (end.year == Instant.ofEpochMilli(now).atZone(moscow).year) "d MMMM" else "dd.MM.yyyy"
+            val time = if (end.hour == 0 && end.minute == 0) "" else " HH:mm"
+            val formatted = end.format(DateTimeFormatter.ofPattern(date + time, russian))
+            line(ICON_CALENDAR, "Глава ${next.number} бесплатно **$formatted**")
+        }
+    }
+    if (showBuy && closed.isNotEmpty()) {
+        val sale = closed.filter { it.paywall?.canBuy == true }
+        val duplicates = sale.groupingBy { it.number }.eachCount()
+        fun Entry.link(long: Boolean): String {
+            val num = number.takeIf { it.matches(numericChapter) } ?: "№ $id"
+            val team = if (all || duplicates[number] != 1) " · " + group.filter {
+                it.isLetterOrDigit() || it in " .,-"
+            }.take(40).ifBlank { "ID $id" } else ""
+            val prefix = if (long) "Купить главу " else ""
+            return "[$prefix$num$team]($base/$id)"
+        }
+        val first = next?.takeIf { it in sale } ?: sale.lastOrNull { !it.external } ?: sale.lastOrNull()
+        if (first != null) {
+            val price = first.paywall?.cost()?.let { " · $it" }.orEmpty()
+            line(ICON_TAG, "**${first.link(true)}**$price")
+            val more = sale.asReversed().filter { it.id != first.id }
+            var truncated = false
+            for ((i, row) in more.withIndex()) {
+                val link = row.link(false)
+                if (text.length + link.length > 10_000 || i >= 16) {
+                    truncated = true
+                    break
+                }
+                text.append(if (i == 0) "Ещё на ReManga  " else if (i % 4 == 0) "\n\n" else "  ·  ").append(link)
+            }
+            if (more.isNotEmpty()) text.append("\n\n")
+            if (truncated || sale.size != closed.size) text.append("[Все главы на ReManga]($base/main)\n\n")
+        } else {
+            line(ICON_TAG, "[Условия доступа на ReManga]($base/main)")
+        }
+    }
+    if (showHelp) line(ICON_SETTINGS, "**ExManga** → **⋯** → **Настройки**")
+    return text.append(original.orEmpty()).toString().trimEnd().ifBlank { null }
 }

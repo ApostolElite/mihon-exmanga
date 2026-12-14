@@ -18,6 +18,7 @@ import eu.kanade.tachiyomi.source.online.HttpSource
 import eu.kanade.tachiyomi.source.model.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.*
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.json.JSONObject
 import uy.kohesive.injekt.Injekt
@@ -72,7 +73,7 @@ class ExManga : HttpSource(), ConfigurableSource {
 
     private class Shelf : Filter.CheckBox("Мои закладки ExManga (нужен вход)")
     override fun getFilterList() = FilterList(
-        Filter.Header("⚙ Вход и главы → закройте фильтры → ⋯ → Настройки"),
+        Filter.Header("Вход и главы в каталоге → ⋯ → Настройки"),
         Shelf(),
     )
     override suspend fun getPopularManga(page: Int) = listing(page,"","-score")
@@ -109,58 +110,93 @@ class ExManga : HttpSource(), ConfigurableSource {
         MangasPage(rows.map(::manga), rows.isNotEmpty() && more)
     }
 
+    // Kuchie can request details and chapters separately, in either order. Pair only
+    // complementary calls. The next request of the same kind always goes online.
+    private data class Snapshot(
+        val title: JSONObject?, val entries: List<Entry>, val loginError: LoginRequired?, val exFailed: Boolean,
+    )
+    private data class Key(
+        val dir: String, val all: Boolean, val ex: Boolean, val web: List<Byte>?, val accountId: Any?,
+    )
+    private class Slot {
+        var key: Key? = null
+        var chapters = false
+        var created = 0L
+        var value: Snapshot? = null
+    }
+    private val slots = Array(8) { Slot() }
+
+    private fun load(dir: String, all: Boolean, useEx: Boolean, details: Boolean, chapters: Boolean): Snapshot {
+        val slot = slots[dir.hashCode() and (slots.size - 1)]
+        return synchronized(slot) {
+            fun identity() = Key(dir, all, useEx, remanga.cacheIdentity(), if (useEx) account.cacheIdentity else null)
+            val key = identity()
+            val old = slot.value
+            slot.value = null
+            if (old != null && details != chapters && chapters != slot.chapters && slot.key == key &&
+                System.nanoTime() - slot.created in 0..6_000_000_000L) return@synchronized old
+            val url = "$API/titles/".toHttpUrl().newBuilder().addPathSegment(dir).addPathSegment("").build()
+            var login: LoginRequired? = null
+            val data = try {
+                re(url.toString())
+            } catch (e: LoginRequired) {
+                if (!useEx) throw e
+                login = e
+                null
+            }
+            var failed = false
+            val fallback = JSONObject().put("dir", dir)
+            val entries = try {
+                reader.entries(data ?: fallback, all, useEx) { failed = true }
+            } catch (e: LoginRequired) {
+                if (!useEx) throw e
+                login = e
+                reader.entries(fallback, false, true)
+            } catch (e: Exception) {
+                // A failed chapter request must not blank out usable title details.
+                if (chapters || (e !is IOException && e !is org.json.JSONException)) throw e
+                failed = true
+                emptyList()
+            }
+            val result = Snapshot(data, entries, login, failed)
+            if (details != chapters && !failed && login == null && identity() == key) {
+                slot.key = key
+                slot.value = result
+                slot.created = System.nanoTime()
+                slot.chapters = chapters
+            }
+            result
+        }
+    }
+
     override suspend fun getMangaUpdate(manga: SManga, chapters: List<SChapter>, fetchDetails: Boolean,
         fetchChapters: Boolean): SMangaUpdate = withContext(Dispatchers.IO) {
+        if (!fetchDetails && !fetchChapters) return@withContext SMangaUpdate(manga, chapters)
         val dir = getMangaUrl(manga).toHttpUrl().pathSegments.last()
-        val url = "$API/titles/".toHttpUrl().newBuilder().addPathSegment(dir).addPathSegment("").build()
-        var loginError: LoginRequired? = null
-        val data = try {
-            re(url.toString())
-        } catch (e: LoginRequired) {
-            if (!enabled) throw e
-            loginError = e
-            null
-        }
-        val info = if (fetchDetails && data != null) manga(data).apply { initialized = true } else manga
         val all = prefs.getBoolean("all", false)
+        val useEx = enabled
+        val (data, entries, loginError, exFailed) = load(dir, all, useEx, fetchDetails, fetchChapters)
+        val info = if (fetchDetails && data != null) manga(data).apply { initialized = true } else manga
+        val now = System.currentTimeMillis()
+        if (fetchDetails) {
+            val original = if (loginError != null) "Откройте WebView, войдите на ReManga и нажмите ⋯ → Обновить."
+                else info.description
+            info.description = cardDescription(original, dir, entries,
+                prefs.getBoolean("card_help", true), all, prefs.getBoolean("card_summary", true),
+                prefs.getBoolean("buy_links", true), useEx, exFailed, loginError != null, now)
+        }
         val view = paidView
         val showExDate = prefs.getBoolean("ex_date", true)
-        val entries = if (!fetchChapters) emptyList() else {
-            try {
-                reader.entries(data ?: JSONObject().put("dir", dir), all, enabled)
-            } catch (e: LoginRequired) {
-                if (!enabled) throw e
-                loginError = e
-                reader.entries(JSONObject().put("dir", dir), false, true)
-            }
-        }
-        if (fetchDetails) {
-            val help = prefs.getBoolean("card_help", true)
-            val buy = prefs.getBoolean("buy_links", true)
-            if (data == null) {
-                info.description = cardDescription("Откройте WebView, войдите на ReManga и нажмите ⋯ → Обновить.",
-                    dir, emptyList(), help, all)
-            } else if (help || buy) {
-                val purchases = when {
-                    !buy -> emptyList()
-                    fetchChapters -> entries
-                    else -> try {
-                        reader.entries(data, all, useEx = false, preview = true)
-                    } catch (_: IOException) {
-                        emptyList()
-                    } catch (_: org.json.JSONException) {
-                        emptyList()
-                    }
-                }
-                info.description = cardDescription(info.description, dir, purchases, help, all)
-            }
-        }
         val list = if (!fetchChapters) chapters else {
             if (entries.isEmpty()) loginError?.let { throw it }
-            val now = System.currentTimeMillis()
             entries.filter { view != PaidView.HIDE || it.paywall == null || it.external }.map { e ->
                 SChapter.create().apply {
-                    this.url = "${manga.url}/${e.id}${e.suffix}"
+                    // Kuchie hashes the URL *without* the bridge memo for reading progress.
+                    this.url = "${manga.url}/${e.id}"
+                    if (e.exId != null) memo = buildJsonObject {
+                        put("exId", e.exId)
+                        put("onlyEx", e.paywall == null)
+                    }
                     name = e.label(view, showExDate, now)
                     chapter_number = e.number.replace(',', '.').toFloatOrNull() ?: -1f
                     scanlator = e.group
@@ -177,9 +213,10 @@ class ExManga : HttpSource(), ConfigurableSource {
         val exId = when {
             route == "exmanga" -> id
             route.startsWith("exmanga:") -> route.substringAfter(':').toLong()
-            else -> null
+            else -> chapter.memo["exId"]?.jsonPrimitive?.longOrNull
         }
-        val checkRe = prefs.getBoolean("check_purchase", true) && chapter.scanlator != "ExManga"
+        val onlyEx = chapter.memo["onlyEx"]?.jsonPrimitive?.booleanOrNull ?: (chapter.scanlator == "ExManga")
+        val checkRe = prefs.getBoolean("check_purchase", true) && !onlyEx
         reader.pages(id, enabled, exId, checkRe, prefs.getBoolean("buy_links", true)).mapIndexed { i,url -> Page(i,"",url) }
     }
 
@@ -202,18 +239,18 @@ class ExManga : HttpSource(), ConfigurableSource {
                 }
             })
         }
-        toggle("ex", "📚 Подключить ExManga", "Искать дополнительные главы. Выключение удалит сохранённый вход.")
+        toggle("ex", "Подключить ExManga", "Добавлять главы из ExManga. Отключение удалит вход.")
         // Kuchie supplies an Application, with no Activity to host Android dialogs.
         if (ctx is Application) {
-            toggle(REMEMBER_EX, "Запоминать вход ExManga", "Хранить сеанс на этом устройстве. Пароль не сохраняется.")
+            toggle(REMEMBER_EX, "Запоминать вход ExManga", "На этом устройстве, без пароля.")
             val refreshEx = setupKuchieLogin(screen)
-            toggle(RE_WEB, "🌐 Сеанс ReManga", "Откройте WebView в карточке и войдите на сайте. Выключите для чтения как гость.")
+            toggle(RE_WEB, "Сеанс ReManga", "Войдите через WebView в карточке. Выключите для гостевого режима.")
             // Kuchie implements a subset of AndroidX. Returning false turns the
             // checkbox into an action and leaves it ready for the next check.
             val check = CheckBoxPreference(ctx)
             fun refreshRe() {
                 val message = remanga.status()
-                check.title = if (message.startsWith("Вход подтверждён")) "✓ Вы вошли в ReManga" else "Проверить вход ReManga"
+                check.title = if (message.startsWith("Вход подтверждён")) "Вы вошли в ReManga" else "Проверить вход ReManga"
                 check.summary = message
             }
             check.key = RE_CHECK
@@ -229,7 +266,7 @@ class ExManga : HttpSource(), ConfigurableSource {
         }
         screen.addPreference(ListPreference(ctx).apply {
             key = "paid_view"
-            title = "📖 Платные главы ReManga"
+            title = "Платные главы ReManga"
             val choices = PaidView.values().map { it.label }.toTypedArray<CharSequence>()
             entries = choices
             entryValues = choices
@@ -239,12 +276,13 @@ class ExManga : HttpSource(), ConfigurableSource {
                 true
             }
         })
+        toggle("card_summary", "Сводка в карточке", "Сколько глав открыто и когда откроется следующая.")
         toggle("buy_links", "«Купить» в описании", "Ссылка ведёт на главу в ReManga. Оплата только на сайте.")
         toggle("ex_date", "Сроки у глав [ExManga]", "Когда они станут бесплатными на ReManga.")
-        toggle("check_purchase", "Сначала проверить ReManga", "Если главу уже купили или открыли, читать её с ReManga. Иначе — с ExManga.")
+        toggle("check_purchase", "Сначала проверить ReManga", "Читать открытые и купленные главы с ReManga.")
         toggle("all", "Все переводы", "Выключено — только ваша или первая ветка.", false)
         if (ctx is Application) {
-            toggle("card_help", "⚙ Подсказка в карточке", "Как найти это меню. После изменений нажмите ⋯ → Обновить в карточке.")
+            toggle("card_help", "Подсказка в карточке", "Путь к настройкам. Для применения нажмите ⋯ → Обновить.")
             return
         }
         screen.addPreference(Preference(ctx).apply {
