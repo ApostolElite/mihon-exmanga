@@ -214,11 +214,11 @@ class KuchieTest {
             || !data.at("/1/name").asText().contains("[ExManga]")
             || data.at("/2/name").asText().contains("платно")) throw new AssertionError(data);
         var desc = invoke(apk, details).path("description").asText();
-        if (paidLoads != 1 || !desc.contains("2 из 4") || !desc.contains("**ExManga** +1")
-            || !desc.contains("20 монет") || desc.split("data:image/png;base64,").length != 5)
+        if (paidLoads != 1 || !desc.contains("2 из 4") || !desc.contains("40 · нужен вход")
+            || !desc.contains("20 монет") || desc.split("data:image/png;base64,").length != 6)
             throw new AssertionError("Summary or paired request failed");
         if (!desc.contains("Купить главу 41](https://remanga.org/manga/paid/457)")
-            || !desc.contains("[40](https://remanga.org/manga/paid/456)")
+            || !desc.contains("Купить главу 40](https://remanga.org/manga/paid/456)")
             || desc.contains("/paid/455") || !desc.contains("Настройки") || !desc.endsWith("Описание"))
             throw new AssertionError(desc);
         if (!invoke(apk, """
@@ -243,6 +243,11 @@ class KuchieTest {
         newlyFree = false;
         if (!invoke(apk, list).at("/1/url").asText().equals(extra) || paidLoads != 3)
             throw new AssertionError("Manual refresh was cached");
+        toggle(apk, "buy_ex", false);
+        var filtered = invoke(apk, details).path("description").asText();
+        if (filtered.contains("/paid/456)") || !filtered.contains("/paid/457)") || !filtered.contains("40 · нужен вход"))
+            throw new AssertionError("Optional purchase links for matching chapters");
+        toggle(apk, "buy_ex", true);
         toggle(apk, "card_summary", false);
         toggle(apk, "buy_links", false);
         toggle(apk, "card_help", false);

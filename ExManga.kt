@@ -57,7 +57,7 @@ class ExManga : HttpSource(), ConfigurableSource {
         url = titlePath(o.getString("dir"))
         title = listOf("main_name","rus_name","name","secondary_name","dir").map(o::text).first { it.isNotEmpty() }
         thumbnail_url = cover((o.optJSONObject("cover") ?: o.optJSONObject("img"))?.text("mid").orEmpty())
-        description = o.text("description").ifEmpty { null }
+        description = cleanSynopsis(o.text("description"))
         genre = (o.optJSONArray("genres").objects() + o.optJSONArray("categories").objects())
             .map { it.text("name") }.distinct().joinToString(", ").ifEmpty { null }
         author = o.optJSONArray("creators").objects().filter { it.optInt("type") != 3 }
@@ -183,7 +183,8 @@ class ExManga : HttpSource(), ConfigurableSource {
                 else info.description
             info.description = cardDescription(original, dir, entries,
                 prefs.getBoolean("card_help", true), all, prefs.getBoolean("card_summary", true),
-                prefs.getBoolean("buy_links", true), useEx, exFailed, loginError != null, now)
+                prefs.getBoolean("buy_links", true), useEx, exFailed, loginError != null, now,
+                guest = useEx && !account.hasSession, buyExternal = prefs.getBoolean("buy_ex", true))
         }
         val view = paidView
         val showExDate = prefs.getBoolean("ex_date", true)
@@ -276,9 +277,10 @@ class ExManga : HttpSource(), ConfigurableSource {
                 true
             }
         })
-        toggle("card_summary", "Сводка в карточке", "Сколько глав открыто и когда откроется следующая.")
-        toggle("buy_links", "«Купить» в описании", "Ссылка ведёт на главу в ReManga. Оплата только на сайте.")
-        toggle("ex_date", "Сроки у глав [ExManga]", "Когда они станут бесплатными на ReManga.")
+        toggle("card_summary", "Сводка в карточке", "Главы обоих источников и дата открытия на ReManga.")
+        toggle("buy_links", "«Купить» в описании", "Нажмите номер главы для перехода на ReManga.")
+        toggle("buy_ex", "Ссылки для глав [ExManga]", "Показывать покупку на ReManga и для этих глав.")
+        toggle("ex_date", "Сроки у глав [ExManga]", "Показывать дату ReManga в списке глав.")
         toggle("check_purchase", "Сначала проверить ReManga", "Читать открытые и купленные главы с ReManga.")
         toggle("all", "Все переводы", "Выключено — только ваша или первая ветка.", false)
         if (ctx is Application) {

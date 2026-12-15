@@ -8,11 +8,11 @@ Square 1:1 original app icon artwork for the ExManga manga reader. A beautifully
 
 </details>
 
-Иконки для описания нарисованы в SVG. Чтобы обновить PNG после редактирования, запустите в корне проекта с Inkscape и ImageMagick 7.
+Иконки для описания нарисованы в SVG с прозрачным фоном. Синяя эмблема выполнена по мотивам [знака ReManga](https://remanga.org/icon.png). Монета с буквой R, книга, календарь и ползунки разработаны для расширения. Чтобы обновить PNG после редактирования, запустите в корне проекта с Inkscape и ImageMagick 7.
 
 ```bash
 for svg in icon/card/*.svg; do
-  inkscape "$svg" -w 48 -h 48 --export-type=png -o - | magick png:- -strip +dither -colors 24 -define png:compression-level=9 PNG8:"${svg%.svg}.png"
+  inkscape "$svg" -w 60 -h 60 --export-type=png -o - | magick png:- -strip +dither -colors 48 -define png:compression-level=9 "${svg%.svg}.png"
 done
 ```
 

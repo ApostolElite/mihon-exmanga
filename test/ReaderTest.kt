@@ -77,16 +77,16 @@ fun main(args: Array<String>) {
     ]}""") }) { JSONArray("""[{"id":85,"tome":1,"chapter":"41.0"},{"id":86,"tome":1,"chapter":"40"}]""") }
     val rows = same.entries(title, false, true)
     check(rows.size == 2 && rows.first().exId == 85L && rows.last().exId == null)
-    check(rows.first().label(PaidView.BOTH, true, now).contains("[ост. 1 дн 2 ч]"))
+    check(rows.first().label(PaidView.BOTH, true, now).contains("ReManga с 16.12 · 1 д 2 ч"))
     check(rows.first().label(PaidView.BOTH, false, now) == "Глава 41 [ExManga]")
-    val card = cardDescription("Сюжет", "a(b)", rows, true, false)!!
+    val card = cardDescription("Сюжет", "a(b)", rows, true, false, now = now)!!
     check(card.contains("Купить главу 41](https://remanga.org/manga/a%28b%29/41)") && !card.contains("a%28b%29/85"))
     check(!card.contains("Купить главу 40") && card.endsWith("Сюжет"))
-    check(card.contains("1 из 2") && card.contains("**ExManga** +1"))
-    check(card.contains("20 монет") && !card.contains("бесплатно"))
+    check(card.contains("1 из 2") && card.contains("**ExManga**") && card.contains("глава 41"))
+    check(card.contains("20 монет") && card.contains("бесплатно с **16 декабря**"))
     val public = rows.map { it.copy(exId = null) }
     val summary = cardDescription(null, "a", public, false, false, now = now)!!
-    check(summary.contains("Глава 41 бесплатно **16 декабря**") && summary.contains("**ExManga** +0"))
+    check(summary.contains("Гл. 41 бесплатно с **16 декабря**") && summary.contains("без дополнений"))
     check(public.first().label(PaidView.BOTH, true, now).endsWith(" · 20 монет"))
     val future = public.first().copy(paywall = Paywall(timestamp("2027-01-26"), true, "22"))
     check(future.label(PaidView.BOTH, true, now).startsWith("Глава 41\n[платно до 26.01.2027]\n"))
@@ -95,7 +95,7 @@ fun main(args: Array<String>) {
     check(Paywall(null, true, "21").cost() == "21 монета")
     check(Paywall(null, true, "1.5").cost() == "1,5 монеты")
     val failed = cardDescription(null, "a", public, false, false, exFailed = true, now = now)!!
-    check("ExManga недоступен" in failed && "+0" !in failed.substringAfter("из 2").substringBefore("\n"))
+    check("нет ответа" in failed && "без дополнений" !in failed)
     check("ExManga" !in cardDescription(null, "a", public, false, false, useEx = false, now = now)!!)
     val many = (1L..500L).map { future.copy(id = it, number = it.toString()) }
     val limited = cardDescription("Сюжет", "a", many, true, false, now = now)!!
@@ -105,6 +105,27 @@ fun main(args: Array<String>) {
     malformed.entries(title, false, true) { errors++ }
     reader.entries(title, false, true) { errors++ }
     check(errors == 2)
+    val extras = (256L downTo 252L).map {
+        Entry(it, it.toString(), "", "Team", 0L, "4", Paywall(timestamp("2026-12-15")!! + (it - 252) * 86400000L, true, "20"), it)
+    }
+    fun display(list: List<Entry>, guest: Boolean = false, buys: Boolean = true) =
+        cardDescription("Сюжет", "hero", list, false, false, now = now, guest = guest, buyExternal = buys)!!
+    val hero = display(extras)
+    check("главы 252–256" in hero && "Гл. 252 бесплатно с **15 декабря**" in hero && "по 20 монет" in hero)
+    check(extras.all { "[${it.number}](https://remanga.org/manga/hero/${it.id})" in hero })
+    check("нужен вход" in display(extras, guest = true))
+    check("Купить" !in display(extras, buys = false) && "бесплатно с" in display(extras, buys = false))
+    check("252–256" !in display(extras.filter { it.id != 254L }))
+    check("252–256" !in display(extras.map { if (it.id == 252L) it.copy(volume = "3") else it }))
+    val futureExtra = future.copy(exId = future.id)
+    check(futureExtra.label(PaidView.BOTH, true, now).contains("ReManga с 26.01 · 42 д 2 ч"))
+    check(futureExtra.label(PaidView.DATE, true, now).endsWith("ReManga с 26.01"))
+    check(futureExtra.label(PaidView.LEFT, true, now).endsWith("ReManga · ост. 42 дн 2 ч"))
+    check(futureExtra.label(PaidView.MARK, true, now).endsWith("ReManga · платно"))
+    val mixed = display(extras.drop(1) + extras.first().copy(paywall = Paywall(now + 10000, true, "10")))
+    check("по 20 монет" !in mixed && "10 монет" in mixed && "20 монет" in mixed)
+    check(cleanSynopsis("""<p dir="ltr"><span style="white-space: pre-wrap;">Дейви &amp; Ко</span></p><p>Текст</p>""") == "Дейви & Ко\n\nТекст")
+    check(cleanSynopsis("<p><br/></p>") == null)
     val purchased = Reader({ JSONObject("""{"is_paid":true,"is_bought":true,
         "pages":[{"link":"https://img.reimg.org/member.jpg"}]}""") }) { url ->
         check(url == "$EX/chapter?id=85")

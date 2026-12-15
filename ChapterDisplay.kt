@@ -51,13 +51,17 @@ internal data class Paywall(val until: Long?, val canBuy: Boolean, val price: St
         return n.replace('.', ',') + " " + word
     }
 
-    fun badge(view: PaidView, now: Long): String {
+    fun badge(view: PaidView, now: Long, external: Boolean = false): String {
+        if (external && view == PaidView.MARK) return "ReManga · платно"
+        if (external && until == null) return "ReManga · дата неизвестна"
+        if (external && until != null && until <= now) return "ReManga · срок уточняется"
         if (view == PaidView.MARK || view == PaidView.HIDE) return "[платно]"
         if (until == null) return "[платно · дата неизвестна]"
         if (until <= now) return "[платно · срок уточняется]"
         val end = Instant.ofEpochMilli(until).atZone(moscow)
         val current = Instant.ofEpochMilli(now).atZone(moscow)
-        val pattern = (if (end.year == current.year) "dd.MM" else "dd.MM.yyyy") +
+        val nearby = external && end.isBefore(current.plusDays(90))
+        val pattern = (if (end.year == current.year || nearby) "dd.MM" else "dd.MM.yyyy") +
             (if (end.hour == 0 && end.minute == 0) "" else " HH:mm")
         val date = end.format(DateTimeFormatter.ofPattern(pattern, Locale.ROOT))
         val minutes = (until - now) / 60_000
@@ -67,6 +71,14 @@ internal data class Paywall(val until: Long?, val canBuy: Boolean, val price: St
             hours > 0 -> "$hours ч" + if (minutes % 60 == 0L) "" else " ${minutes % 60} мин"
             minutes > 0 -> "$minutes мин"
             else -> "<1 мин"
+        }
+        // The lock belongs to ReManga. Do not mark the ExManga copy as paid.
+        if (external) {
+            if (view == PaidView.LEFT) return "ReManga · ост. $left"
+            val short = "ReManga с $date"
+            if (view == PaidView.DATE) return short
+            val rest = left.replace(" дн", " д")
+            return if (short.length + rest.length <= 24) "$short · $rest" else "$short\n[ост. $left]"
         }
         return when (view) {
             PaidView.DATE -> "[платно до $date]"
@@ -83,7 +95,7 @@ internal data class Entry(
     val external get() = exId != null
     fun label(view: PaidView, showExternalDate: Boolean, now: Long): String {
         val heading = if (number.isBlank()) "Глава (ID $id)" else "Глава $number"
-        val badge = if (external && (!showExternalDate || view == PaidView.HIDE)) null else paywall?.badge(view, now)
+        val badge = if (external && (!showExternalDate || view == PaidView.HIDE)) null else paywall?.badge(view, now, external)
         return buildString {
             append(heading)
             if (external) append(" [ExManga]")
@@ -102,70 +114,132 @@ internal data class Entry(
 private val numericChapter = Regex("[0-9]+([.,][0-9]+)?")
 private val russian = Locale.forLanguageTag("ru")
 
-/** All four PNGs together take less than 2.5 kB of Kuchie's 16,000 character limit. */
-private fun icon(data: String) = "![](data:image/png;base64,$data#20x20)  "
+private val htmlBreak = Regex("(?i)<(?:br\\s*/?|/p|/div|/li|/h[1-6])\\s*>")
+private val htmlElement = Regex("</?[A-Za-z][^<>]*>")
+private val blankLines = Regex("\\n[\\t ]*\\n+")
+
+/** ReManga sends HTML paragraphs. Kuchie's description widget accepts Markdown. */
+internal fun cleanSynopsis(raw: String): String? = raw.replace("\r", "")
+    .replace(htmlBreak, "\n\n").replace(htmlElement, "")
+    .replace("&nbsp;", " ").replace("&quot;", "\"").replace("&#39;", "'")
+    .replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+    .replace(blankLines, "\n\n").trim().ifEmpty { null }
+
+private fun extraSummary(extras: List<Entry>, all: Boolean): String {
+    if (extras.isEmpty()) return "без дополнений"
+    val numbers = extras.mapNotNull { it.number.toIntOrNull() }.sorted()
+    val unambiguous = !all && numbers.size == extras.size && extras.map { it.volume }.distinct().size == 1
+    val contiguous = unambiguous && numbers.zipWithNext().all { (a, b) -> b.toLong() == a.toLong() + 1 }
+    return when {
+        extras.size == 1 && extras.first().number.matches(numericChapter) -> "глава ${extras.first().number}"
+        contiguous -> "главы ${numbers.first()}–${numbers.last()}"
+        unambiguous && numbers.size <= 3 && numbers.distinct().size == numbers.size ->
+            "главы " + numbers.joinToString(", ")
+        else -> "добавлено ${extras.size}"
+    }
+}
+
+private fun StringBuilder.line(image: String, content: String) {
+    // All icons are local and use the same rendered size on both themes.
+    append("![](data:image/png;base64,").append(image).append("#20x20)  ")
+        .append(content).append("\n\n")
+}
+
+private fun StringBuilder.purchaseLinks(base: String, closed: List<Entry>, all: Boolean) {
+    val sale = closed.asReversed().filter { it.paywall?.canBuy == true }
+    if (sale.isEmpty()) {
+        line(ICON_TAG, "[Условия доступа на ReManga]($base/main)")
+        return
+    }
+    val duplicates = sale.groupingBy { it.number }.eachCount()
+    fun Entry.link(long: Boolean): String {
+        val num = number.takeIf { it.matches(numericChapter) } ?: "№ $id"
+        val team = if (all || duplicates[number] != 1) " · " + group.filter {
+            it.isLetterOrDigit() || it in " .,-"
+        }.take(40).ifBlank { "ID $id" } else ""
+        val prefix = if (long) "Купить главу " else ""
+        return "[$prefix$num$team]($base/$id)"
+    }
+    val samePrice = sale.map { it.paywall?.cost() }.distinct().singleOrNull()
+    val compact = !all && duplicates.values.all { it == 1 } && sale.all {
+        it.number.matches(numericChapter) && it.number.length <= 5
+    }
+    var shown = 0
+    when {
+        sale.size == 1 -> {
+            val entry = sale.first()
+            val price = entry.paywall?.cost()?.let { " · $it" }.orEmpty()
+            line(ICON_TAG, "**${entry.link(true)}**$price")
+            shown++
+        }
+        compact && samePrice != null -> {
+            line(ICON_TAG, "**Купить на ReManga** по $samePrice")
+            val perLine = if (sale.any { it.number.length > 3 }) 4 else 5
+            for (row in sale.take(15).chunked(perLine)) {
+                val links = row.joinToString("  ·  ") { "**${it.link(false)}**" }
+                if (length + links.length > 11_000) break
+                append("      ").append(links).append("\n\n")
+                shown += row.size
+            }
+        }
+        else -> {
+            // Different prices or translators must not share a price label.
+            line(ICON_TAG, "**Купить на ReManga**")
+            for (entry in sale.take(8)) {
+                val price = entry.paywall?.cost()?.let { " · $it" }.orEmpty()
+                val link = entry.link(true) + price
+                if (length + link.length > 11_000) break
+                append(link).append("\n\n")
+                shown++
+            }
+        }
+    }
+    if (shown < closed.size) append("[Все главы на ReManga]($base/main)\n\n")
+}
 
 internal fun cardDescription(
     original: String?, dir: String, entries: List<Entry>, showHelp: Boolean, all: Boolean,
     showSummary: Boolean = true, showBuy: Boolean = true, useEx: Boolean = true,
     exFailed: Boolean = false, reFailed: Boolean = false, now: Long = System.currentTimeMillis(),
+    guest: Boolean = false, buyExternal: Boolean = true,
 ): String? {
     val base = SITE + titlePath(dir).replace("(", "%28").replace(")", "%29")
     val text = StringBuilder()
-    fun line(image: String, content: String) {
-        text.append(icon(image)).append(content).append("\n\n")
-    }
     val closed = entries.filter { it.paywall != null }
-    val next = closed.filter { !it.external && (it.paywall?.until ?: 0) > now }
-        .minByOrNull { it.paywall!!.until!! }
-    if (showSummary && !reFailed && entries.isNotEmpty()) {
+    if (showSummary && entries.isNotEmpty()) {
+        val extras = entries.filter { it.external }
         val total = entries.count { !it.external || it.paywall != null }
-        val count = if (total == 0) "ReManga — нет глав" else "**ReManga** ${total - closed.size} из $total"
-        val ex = when {
-            !useEx -> ""
-            exFailed -> " · ExManga недоступен"
-            else -> " · **ExManga** +${entries.count { it.external }}"
+        if (!reFailed) {
+            val count = if (total == 0) "нет глав" else "открыто ${total - closed.size} из $total"
+            text.line(ICON_REMANGA, "**ReManga**   $count")
         }
-        line(ICON_BOOK, count + ex)
-        if (next != null && next.number.matches(numericChapter)) {
+        if (useEx) {
+            val ex = when {
+                exFailed -> "нет ответа"
+                guest && extras.isNotEmpty() -> extraSummary(extras, all).removePrefix("главы ").removePrefix("глава ") + " · нужен вход"
+                else -> extraSummary(extras, all)
+            }
+            text.line(ICON_BOOK, "**ExManga**   $ex")
+        }
+        // Every paid ReManga chapter has its own schedule even if ExManga lists it.
+        val next = closed.filter { (it.paywall?.until ?: 0) > now && it.number.matches(numericChapter) }
+            .minByOrNull { it.paywall!!.until!! }
+        if (next != null && !reFailed) {
             val end = Instant.ofEpochMilli(next.paywall!!.until!!).atZone(moscow)
-            val date = if (end.year == Instant.ofEpochMilli(now).atZone(moscow).year) "d MMMM" else "dd.MM.yyyy"
+            val date = when {
+                end.year != Instant.ofEpochMilli(now).atZone(moscow).year -> "dd.MM.yyyy"
+                end.hour != 0 || end.minute != 0 || next.number.length > 3 -> "dd.MM"
+                else -> "d MMMM"
+            }
             val time = if (end.hour == 0 && end.minute == 0) "" else " HH:mm"
             val formatted = end.format(DateTimeFormatter.ofPattern(date + time, russian))
-            line(ICON_CALENDAR, "Глава ${next.number} бесплатно **$formatted**")
+            text.line(ICON_CALENDAR, "Гл. ${next.number} бесплатно с **$formatted**")
         }
     }
-    if (showBuy && closed.isNotEmpty()) {
-        val sale = closed.filter { it.paywall?.canBuy == true }
-        val duplicates = sale.groupingBy { it.number }.eachCount()
-        fun Entry.link(long: Boolean): String {
-            val num = number.takeIf { it.matches(numericChapter) } ?: "№ $id"
-            val team = if (all || duplicates[number] != 1) " · " + group.filter {
-                it.isLetterOrDigit() || it in " .,-"
-            }.take(40).ifBlank { "ID $id" } else ""
-            val prefix = if (long) "Купить главу " else ""
-            return "[$prefix$num$team]($base/$id)"
-        }
-        val first = next?.takeIf { it in sale } ?: sale.lastOrNull { !it.external } ?: sale.lastOrNull()
-        if (first != null) {
-            val price = first.paywall?.cost()?.let { " · $it" }.orEmpty()
-            line(ICON_TAG, "**${first.link(true)}**$price")
-            val more = sale.asReversed().filter { it.id != first.id }
-            var truncated = false
-            for ((i, row) in more.withIndex()) {
-                val link = row.link(false)
-                if (text.length + link.length > 10_000 || i >= 16) {
-                    truncated = true
-                    break
-                }
-                text.append(if (i == 0) "Ещё на ReManga  " else if (i % 4 == 0) "\n\n" else "  ·  ").append(link)
-            }
-            if (more.isNotEmpty()) text.append("\n\n")
-            if (truncated || sale.size != closed.size) text.append("[Все главы на ReManga]($base/main)\n\n")
-        } else {
-            line(ICON_TAG, "[Условия доступа на ReManga]($base/main)")
-        }
+    if (showBuy) {
+        val eligible = closed.filter { buyExternal || !it.external }
+        if (eligible.isNotEmpty()) text.purchaseLinks(base, eligible, all)
     }
-    if (showHelp) line(ICON_SETTINGS, "**ExManga** → **⋯** → **Настройки**")
+    if (showHelp) text.line(ICON_SETTINGS, "**ExManga** → **⋯** → **Настройки**")
     return text.append(original.orEmpty()).toString().trimEnd().ifBlank { null }
 }

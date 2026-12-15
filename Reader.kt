@@ -133,7 +133,7 @@ internal class Reader(val re: (String) -> JSONObject, val ex: (String) -> Any) {
         val pages = if (data == null || locked != null) {
             if (exId == null || !useEx) {
                 val badge = locked?.badge(PaidView.DATE, System.currentTimeMillis()) ?: "[платно]"
-                val where = if (buyLinks && locked?.canBuy == true) "Раскройте описание и нажмите «Купить»"
+                val where = if (buyLinks && locked?.canBuy == true) "В описании нажмите номер главы в разделе «Купить»"
                     else "Откройте WebView в карточке и проверьте доступ на сайте"
                 throw IOException("ReManga $badge. $where. После покупки нажмите ⋯ → Обновить.")
             }
