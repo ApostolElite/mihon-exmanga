@@ -148,7 +148,7 @@ private fun StringBuilder.line(image: String, content: String) {
 private fun StringBuilder.purchaseLinks(base: String, closed: List<Entry>, all: Boolean) {
     val sale = closed.asReversed().filter { it.paywall?.canBuy == true }
     if (sale.isEmpty()) {
-        line(ICON_TAG, "[Условия доступа на ReManga]($base/main)")
+        line(ICON_COIN, "[Условия доступа на ReManga]($base/main)")
         return
     }
     val duplicates = sale.groupingBy { it.number }.eachCount()
@@ -169,11 +169,11 @@ private fun StringBuilder.purchaseLinks(base: String, closed: List<Entry>, all: 
         sale.size == 1 -> {
             val entry = sale.first()
             val price = entry.paywall?.cost()?.let { " · $it" }.orEmpty()
-            line(ICON_TAG, "**${entry.link(true)}**$price")
+            line(ICON_COIN, "**${entry.link(true)}**$price")
             shown++
         }
         compact && samePrice != null -> {
-            line(ICON_TAG, "**Купить на ReManga** по $samePrice")
+            line(ICON_COIN, "**Купить на ReManga** по $samePrice")
             val perLine = if (sale.any { it.number.length > 3 }) 4 else 5
             for (row in sale.take(15).chunked(perLine)) {
                 val links = row.joinToString("  ·  ") { "**${it.link(false)}**" }
@@ -184,7 +184,7 @@ private fun StringBuilder.purchaseLinks(base: String, closed: List<Entry>, all: 
         }
         else -> {
             // Different prices or translators must not share a price label.
-            line(ICON_TAG, "**Купить на ReManga**")
+            line(ICON_COIN, "**Купить на ReManga**")
             for (entry in sale.take(8)) {
                 val price = entry.paywall?.cost()?.let { " · $it" }.orEmpty()
                 val link = entry.link(true) + price
@@ -219,7 +219,7 @@ internal fun cardDescription(
                 guest && extras.isNotEmpty() -> extraSummary(extras, all).removePrefix("главы ").removePrefix("глава ") + " · нужен вход"
                 else -> extraSummary(extras, all)
             }
-            text.line(ICON_BOOK, "**ExManga**   $ex")
+            text.line(ICON_EXMANGA, "**ExManga**   $ex")
         }
         // Every paid ReManga chapter has its own schedule even if ExManga lists it.
         val next = closed.filter { (it.paywall?.until ?: 0) > now && it.number.matches(numericChapter) }

@@ -1,19 +1,31 @@
-# Графика ExManga
+# Значки ExManga и ReManga
 
-Значок каталога и пакета берётся из `icon/eu.kanade.tachiyomi.extension.ru.exmanga.png`. В ветке repo он публикуется по пути `kuchie/icon/eu.kanade.tachiyomi.extension.ru.exmanga.png`. Новая иллюстрация создана в режиме генерации по тексту (ImageGen), затем приведена к размеру 192 × 192.
+Это стороннее расширение для Kuchie и Mihon. Знаки принадлежат соответствующим сервисам. В версии 1.6.11 используются следующие исходники.
 
-<details><summary>Исходный запрос для значка</summary>
+| Где видно | Файл в проекте | Источник |
+| --- | --- | --- |
+| Каталог Kuchie и значок расширения | [PNG 128 × 128](eu.kanade.tachiyomi.extension.ru.exmanga.png) | Файл `images/icon_128.png` из браузерного расширения [ExManga 4.6.1](https://exmanga.org/) без изменений |
+| Строка ExManga | [PNG 48 × 48](card/exmanga.png) | `images/icon_48.png` из того же архива, PNG сжат без потерь |
+| Строка ReManga | [PNG 48 × 48](card/remanga.png) | Кадр 48 × 48 из [favicon.ico сайта ReManga](https://remanga.org/favicon.ico) |
+| Покупка главы | [SVG](card/coin.svg) · [PNG 60 × 60](card/coin.png) | SVG из кнопки «Открыть за 20» в [главе 252](https://remanga.org/manga/%3C17.06.2026%3Efull-level-hero-is-returning_/2819205/) на ReManga, элемент с `data-testid="coins_buy_chapter_btn"` |
 
-Square 1:1 original app icon artwork for the ExManga manga reader. A beautifully simple, bold, folded-paper monogram merging an open manga book with a capital M. Two chunky chiseled page shapes and one small coral red ribbon bookmark on the right, with a precise V notch. Luminous ivory left page and rich periwinkle lavender right page. Make a crisp diagonal negative space fold at the spine. Minimal Japanese graphic design, harmonious geometry, slight tactile gradient depth, impeccable silhouette and contrast, instantly readable at 32px. The centered mark occupies about 76 percent of the width and 68 percent of the height. The background is full bleed, a dark midnight indigo with gentle lighting, edge to edge, NO rounded app tile inside the image. No frame, no surrounding white, no cast shadow outside, no attached text, numbers, lines of text, characters, faces, stars, emojis or embellishments. A single finished small-size logo asset, front on.
+Значки календаря и настроек относятся к интерфейсу расширения. Сборка встраивает файлы `card/*.png` в описание. Kuchie отображает их в размере 20 × 20 без дополнительных сетевых запросов.
 
-</details>
+## Проверка исходников
 
-Иконки для описания нарисованы в SVG с прозрачным фоном. Синяя эмблема выполнена по мотивам [знака ReManga](https://remanga.org/icon.png). Монета с буквой R, книга, календарь и ползунки разработаны для расширения. Чтобы обновить PNG после редактирования, запустите в корне проекта с Inkscape и ImageMagick 7.
+Архив `exmanga_4.6.1.zip` доступен по ссылке из [списка версий ExManga](https://exmanga.org/api/version). Адрес загрузки временный. Сверить загруженные файлы можно по SHA-256.
 
-```bash
-for svg in icon/card/*.svg; do
-  inkscape "$svg" -w 60 -h 60 --export-type=png -o - | magick png:- -strip +dither -colors 48 -define png:compression-level=9 "${svg%.svg}.png"
-done
+```text
+81ed6edebced024394b578ff79c9b0dadd60ed4eaace1805bd31450d4424245f  exmanga_4.6.1.zip
+358780792f2b8005f640978126599c689ff88e2ee01c700dd0efc3415df4b193  favicon.ico
+8ae8e5a6fd4ab40e1021c897405db716aeb7377544360147088ba9843754cc3b  card/coin.svg
 ```
 
-Сборка встраивает эти PNG в расширение. При открытии описания Kuchie не обращается к серверу за иконками.
+Сохраните архив и favicon.ico в этом каталоге. Для проверки логотипов и рендера монеты нужны unzip, ImageMagick 7 и Inkscape. Для каждого сравнения ожидается ноль отличающихся пикселей.
+
+```bash
+unzip -p exmanga_4.6.1.zip images/icon_128.png | cmp - eu.kanade.tachiyomi.extension.ru.exmanga.png
+unzip -p exmanga_4.6.1.zip images/icon_48.png | magick compare -metric AE png:- card/exmanga.png null:
+magick compare -metric AE 'favicon.ico[0]' card/remanga.png null:
+inkscape card/coin.svg -w 60 -h 60 --export-type=png -o - | magick compare -metric AE png:- card/coin.png null:
+```

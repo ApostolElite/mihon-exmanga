@@ -84,6 +84,12 @@ fun main(args: Array<String>) {
     check(!card.contains("Купить главу 40") && card.endsWith("Сюжет"))
     check(card.contains("1 из 2") && card.contains("**ExManga**") && card.contains("глава 41"))
     check(card.contains("20 монет") && card.contains("бесплатно с **16 декабря**"))
+    fun iconFor(label: String) = card.lineSequence().single { label in it }
+        .substringAfter("data:image/png;base64,").substringBefore("#20x20)")
+    check(iconFor("**ReManga**") == ICON_REMANGA)
+    check(iconFor("глава 41") == ICON_EXMANGA)
+    check(iconFor("Купить главу 41") == ICON_COIN)
+    check(setOf(ICON_REMANGA, ICON_EXMANGA, ICON_COIN).size == 3)
     val public = rows.map { it.copy(exId = null) }
     val summary = cardDescription(null, "a", public, false, false, now = now)!!
     check(summary.contains("Гл. 41 бесплатно с **16 декабря**") && summary.contains("без дополнений"))
