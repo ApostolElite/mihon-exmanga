@@ -133,6 +133,15 @@ fun main(args: Array<String>) {
     check("579 монет" in onlyBalance.lineSequence().first() && onlyBalance.endsWith("Сюжет"))
     check("579 монет за том" in sale && "549 монет за том" in sale && "555 монет" !in sale)
     check("[Том 1]($SITE/manga/a/11)" in sale && "[Том 2]($SITE/manga/a/13)" in sale)
+    check("0–3.1" in sale && "3.2–4" in sale && "Не хватает 579 монет" in sale)
+    val partial = cardDescription(null, "a", books, false, false, offers = offers, balance = TitleBalance("550"))!!
+    check("Не хватает 29 монет" in partial && partial.split("Не хватает").size == 2)
+    val compactBooks = cardDescription(null, "a", books, false, false, offers = offers, volumeGuide = false)!!
+    check("0–3.1" !in compactBooks && "[Том 1]" in compactBooks && "Не хватает" !in compactBooks)
+    val openBooks = books.map { it.copy(soldByVolume = false, paywall = null, exId = null) }
+    val guide = cardDescription(null, "a", openBooks, false, false, showBuy = false)!!
+    check("0–3.1" in guide && "[Том 2]($SITE/manga/a/13)" in guide && "монет" !in guide)
+    check("Тома на ReManga" !in cardDescription(null,"a",openBooks,false,false,volumeGuide=false)!!)
     check("Куплено" in sale && "Купить главу" !in sale && "0 монет" in sale)
     check("Тома на ReManga" !in cardDescription(null, "a", books, false, false, showBuy = false)!!)
     val noPrices = Reader({ throw java.io.IOException() }) { error("no history") }.offers(books)
@@ -156,6 +165,10 @@ fun main(args: Array<String>) {
     fun display(list: List<Entry>, guest: Boolean = false, buys: Boolean = true) =
         cardDescription("Сюжет", "hero", list, false, false, now = now, guest = guest, buyExternal = buys)!!
     val hero = display(extras)
+    fun withBalance(amount: String) = cardDescription(null, "a", extras, false, false,
+        now = now, balance = TitleBalance(amount))!!
+    check("Не хватает 0,1 монеты" in withBalance("19.9") && "Не хватает" !in withBalance("20"))
+    check("Не хватает 1 монеты" in withBalance("19"))
     check("главы 252–256" in hero && "Гл. 252 бесплатно с **15 декабря**" in hero && "по 20 монет" in hero)
     check(extras.all { "[${it.number}](https://remanga.org/manga/hero/${it.id})" in hero })
     check("нужен вход" in display(extras, guest = true))
@@ -179,6 +192,36 @@ fun main(args: Array<String>) {
     check(purchased.pages(41,true,85,true).single().endsWith("/member.jpg"))
     check(purchased.pages(41,true,85,false).single().endsWith("/extra.jpg"))
     check(purchased.pages(41,false,85,true).single().endsWith("/member.jpg"))
+    for (response in listOf("{}", """{"pages":[]}""", """{"pages":[[]]}""",
+        """{"pages":[{"link":"https://img.reimg.org/one.jpg"},{}]}""")) {
+        val attempts = mutableListOf<String>()
+        val fallbackReader = Reader({ attempts += it; JSONObject(response) }) {
+            attempts += it
+            JSONArray("""[{"link":"https://exmanga.org/extra.jpg"}]""")
+        }
+        check(fallbackReader.pages(41,true,85,true) == listOf("https://exmanga.org/extra.jpg"))
+        check(attempts == listOf("$API/titles/chapters/41/", "$EX/chapter?id=85"))
+    }
+    val exMissing = Reader({ JSONObject("""{"pages":[{"link":"https://img.reimg.org/open.jpg"}]}""") }) {
+        throw java.io.IOException("ExManga недоступна")
+    }
+    check(exMissing.pages(41,true,85,false,matched=true).single().endsWith("/open.jpg"))
+    check(runCatching { exMissing.pages(85,true,85,false,matched=false) }.isFailure)
+    val bothEmpty = Reader({ JSONObject() }) { JSONArray() }
+    val problem = runCatching { bothEmpty.pages(41,true,85,true) }.exceptionOrNull()?.message.orEmpty()
+    check("ExManga" in problem && "ReManga" in problem)
+    val calls = mutableListOf<String>()
+    val stale = Reader({ JSONObject("""{"is_paid":true,"price":"20"}""") }) { url ->
+        calls += url
+        when (url) {
+            "$EX/manga/history?dir=a" -> JSONArray("""[{"id":42,"chapter":"41"}]""")
+            "$EX/chapter?id=42" -> JSONArray("""[{"link":"https://exmanga.org/42.jpg"}]""")
+            else -> error("Never guess ExManga IDs")
+        }
+    }
+    check(runCatching { stale.pages(42, false, dir = "a") }.isFailure && calls.isEmpty())
+    check(runCatching { stale.pages(41, true, dir = "a") }.isFailure && calls.size == 1)
+    check(stale.pages(42, true, dir = "a").single().endsWith("/42.jpg") && calls.size == 3)
     val noExtra = Reader(re) { error("Unlisted chapter should not trigger ExManga") }
     check(runCatching { noExtra.pages(3,true) }.exceptionOrNull() is java.io.IOException)
     if (args.isNotEmpty()) {

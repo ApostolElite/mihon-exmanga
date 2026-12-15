@@ -192,7 +192,8 @@ class ExManga : HttpSource(), ConfigurableSource {
                 prefs.getBoolean("card_help", true), all, prefs.getBoolean("card_summary", true),
                 showBuy, useEx, exFailed, loginError != null, now,
                 guest = useEx && !account.hasSession, buyExternal = buyExternal, offers = offers, balance = balance,
-                allHidden = entries.isNotEmpty() && visible.isEmpty())
+                allHidden = entries.isNotEmpty() && visible.isEmpty(),
+                volumeGuide = prefs.getBoolean("volume_guide", true))
         }
         val showExDate = prefs.getBoolean("ex_date", true)
         val showVolume = prefs.getBoolean("show_volume", true)
@@ -217,7 +218,10 @@ class ExManga : HttpSource(), ConfigurableSource {
     }
 
     override suspend fun getPageList(chapter: SChapter) = withContext(Dispatchers.IO) {
-        val id = chapter.url.substringBefore('#').substringAfterLast('/').toLong()
+        val path = chapter.url.substringBefore('#')
+        val id = path.substringAfterLast('/').toLong()
+        val dir = if (path.startsWith("/manga/")) (SITE + path).toHttpUrl().pathSegments
+            .takeIf { it.size == 3 && it.first() == "manga" }?.get(1) else null
         val route = chapter.url.substringAfter('#', "")
         val exId = when {
             route == "exmanga" -> id
@@ -226,7 +230,8 @@ class ExManga : HttpSource(), ConfigurableSource {
         }
         val onlyEx = chapter.memo["onlyEx"]?.jsonPrimitive?.booleanOrNull ?: (chapter.scanlator == "ExManga")
         val checkRe = prefs.getBoolean("check_purchase", true) && !onlyEx
-        reader.pages(id, enabled, exId, checkRe, prefs.getBoolean("buy_links", true)).mapIndexed { i,url -> Page(i,"",url) }
+        reader.pages(id, enabled, exId, checkRe, prefs.getBoolean("buy_links", true),
+            matched = exId != null && !onlyEx, dir = dir).mapIndexed { i,url -> Page(i,"",url) }
     }
 
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
@@ -288,11 +293,12 @@ class ExManga : HttpSource(), ConfigurableSource {
             }
         })
         toggle("show_volume", "Номера томов в списке", "Том 12 · Глава 36. После изменения обновите тайтл.")
+        toggle("volume_guide", "Переходы по томам", "Диапазоны глав и ссылки на начало томов в описании.")
         toggle("card_summary", "Сводка в карточке", "Главы обоих источников и дата открытия на ReManga.")
         toggle("buy_links", "«Купить» в описании", "Нажмите главу или том для перехода на ReManga.")
         toggle("buy_ex", "Ссылки для глав [ExManga]", "Показывать покупку на ReManga и для этих глав.")
         toggle("ex_date", "Сроки у глав [ExManga]", "Показывать дату ReManga в списке глав.")
-        toggle("check_purchase", "Сначала проверить ReManga", "Читать открытые и купленные главы с ReManga.")
+        toggle("check_purchase", "Сначала проверить ReManga", "Если первый источник не отдаёт страницы, проверим второй.")
         toggle("all", "Все переводы", "Выключено — только ваша или первая ветка.", false)
         if (ctx is Application) {
             toggle("card_help", "Подсказка в карточке", "Путь к настройкам. Для применения нажмите ⋯ → Обновить.")

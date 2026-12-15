@@ -231,6 +231,8 @@ class KuchieTest {
 
     private static int paidLoads;
     private static boolean newlyFree;
+    private static boolean emptyRePages;
+    private static boolean emptyExPages;
 
     private static void testPaid(String apk, JsonNode preferences) throws Exception {
         String list = LIST.replace("demo", "paid");
@@ -262,7 +264,19 @@ class KuchieTest {
             if (!invoke(apk, pageCall.formatted(id)).at("/0/imageUrl").asText().endsWith("/extra.jpg"))
                 throw new AssertionError("ExManga routing");
         }
+        if (!invoke(apk, pageCall.formatted("/manga/paid/456")).at("/0/imageUrl").asText().endsWith("/extra.jpg"))
+            throw new AssertionError("Recheck exact history ID for old chapter links");
+        emptyRePages = true;
+        if (!invoke(apk, pageCall.formatted(extra)).at("/0/imageUrl").asText().endsWith("/extra.jpg"))
+            throw new AssertionError("Empty ReManga response did not switch to ExManga");
+        emptyRePages = false;
         newlyFree = true;
+        toggle(apk, "check_purchase", false);
+        emptyExPages = true;
+        if (!invoke(apk, pageCall.formatted(extra)).at("/0/imageUrl").asText().endsWith("/free.jpg"))
+            throw new AssertionError("Matched chapter did not fall back to ReManga");
+        emptyExPages = false;
+        toggle(apk, "check_purchase", true);
         String free = invoke(apk, list).at("/1/url").asText();
         if (!free.equals(extra.substring(0, extra.indexOf('|'))) ||
             !invoke(apk, pageCall.formatted(free)).at("/0/imageUrl").asText().endsWith("/free.jpg"))
@@ -332,6 +346,7 @@ class KuchieTest {
                 }
                 case "/api/chapter" -> {
                     if (!"456".equals(url.queryParameter("id"))) throw new IOException("Wrong chapter");
+                    if (emptyExPages) yield "{\"success\":true,\"data\":[]}";
                     yield """
                         {"success":true,"data":[[{"link":"https://exmanga.org/extra.jpg"}]]}
                         """;
@@ -368,7 +383,7 @@ class KuchieTest {
                     {"results":[{"id":123,"chapter":"2.5","is_paid":false}],"next":null}
                     """;
             }
-            case "/api/v2/titles/chapters/456/" -> newlyFree
+            case "/api/v2/titles/chapters/456/" -> emptyRePages ? "{\"pages\":[]}" : newlyFree
                 ? "{\"pages\":[{\"link\":\"https://img.reimg.org/free.jpg\"}]}"
                 : "{\"is_paid\":true}";
             case "/api/v2/titles/chapters/123/" -> """

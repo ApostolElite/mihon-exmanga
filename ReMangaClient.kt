@@ -125,7 +125,11 @@ internal class ReMangaClient(
     fun get(url: String): JSONObject {
         val target = url.toHttpUrl()
         val token = browserToken()?.takeUnless { state(it) == State.REJECTED }
-        val transport = if (url.startsWith("$VOLUMES/")) optionalClient else api
+        val transport = when {
+            url.startsWith("$VOLUMES/") -> optionalClient
+            target.encodedPath.matches(Regex("/api/v2/titles/chapters/[0-9]+/")) -> checkClient
+            else -> api
+        }
         return try {
             request(target, token, transport)
         } catch (e: LoginRequired) {

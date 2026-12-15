@@ -40,6 +40,11 @@ internal data class VolumeKey(val branch: Long, val number: String)
 private val volumeName = Regex("""Том\s+(\d+)""", RegexOption.IGNORE_CASE)
 
 internal class Reader(val re: (String) -> JSONObject, val ex: (String) -> Any) {
+    private fun history(dir: String): JSONArray {
+        val url = "$EX/manga/history".toHttpUrl().newBuilder().addQueryParameter("dir", dir).build()
+        return ex(url.toString()) as? JSONArray ?: throw IOException("ExManga: неверный формат списка глав")
+    }
+
     // The volume API returns bundle names rather than chapter IDs. Never join
     // by array position or mix publishers with the same volume number.
     fun offers(entries: List<Entry>): Map<VolumeKey, VolumeOffer> {
@@ -98,9 +103,8 @@ internal class Reader(val re: (String) -> JSONObject, val ex: (String) -> Any) {
             }
         }
         if (useEx) {
-            val url = "$EX/manga/history".toHttpUrl().newBuilder().addQueryParameter("dir", dir).build()
             val history = try {
-                ex(url.toString()) as? JSONArray ?: throw IOException("ExManga: неверный формат списка глав")
+                history(dir)
             } catch (e: IOException) {
                 if (result.isEmpty()) throw e
                 onExError()
@@ -153,40 +157,92 @@ internal class Reader(val re: (String) -> JSONObject, val ex: (String) -> Any) {
     }
 
     fun pages(id: Long, useEx: Boolean, exId: Long? = null, checkRe: Boolean = false,
-        buyLinks: Boolean = true): List<String> {
+        buyLinks: Boolean = true, matched: Boolean = checkRe, dir: String? = null): List<String> {
         require(id > 0 && (exId == null || exId > 0))
-        if (exId != null && !useEx && !checkRe) throw IOException("ExManga выключен. Обновите список глав.")
-        val data = when {
-            exId == null -> re("$API/titles/chapters/$id/")
-            checkRe || !useEx -> try {
-                re("$API/titles/chapters/$id/")
-            } catch (e: IOException) {
-                if (!useEx) throw e
-                null
+        if (exId == null) {
+            try {
+                return fromRe(id, buyLinks)
+            } catch (original: IOException) {
+                // A library entry can predate the copy in ExManga. Only a
+                // fresh history match on the exact ID can enable this route.
+                if (!useEx || dir.isNullOrBlank()) throw original
+                val listed = try {
+                    history(dir).objects().any { it.text("id").toLongOrNull() == id }
+                } catch (_: IOException) {
+                    false
+                } catch (_: JSONException) {
+                    false
+                }
+                if (!listed) throw original
+                try {
+                    return fromEx(id)
+                } catch (e: IOException) {
+                    throw IOException("${e.message}\n${original.message}")
+                }
             }
+        }
+        if (!matched) {
+            if (!useEx) throw IOException("ExManga выключен. Обновите список глав.")
+            return fromEx(exId)
+        }
+        if (!useEx) return fromRe(id, buyLinks)
+        // Each service gets at most one attempt. Do not mix partial page lists
+        // or guess the other service's ID from an ExManga-only record.
+        val firstError = try {
+            return if (checkRe) fromRe(id, buyLinks) else fromEx(exId)
+        } catch (e: IOException) { e }
+        try {
+            return if (checkRe) fromEx(exId) else fromRe(id, buyLinks)
+        } catch (e: IOException) {
+            val reError = if (checkRe) firstError else e
+            val exError = if (checkRe) e else firstError
+            throw IOException("${exError.message}\n${reError.message}")
+        }
+    }
+
+    private fun fromRe(id: Long, buyLinks: Boolean): List<String> = readPages("ReManga") {
+        val data = re("$API/titles/chapters/$id/")
+        val locked = data.paywall()
+        if (locked != null) {
+            if (data.optInt("purchase_type") == 3) {
+                val volume = data.text("tome").toIntOrNull()?.let { "Том $it" } ?: "Этот том"
+                val where = if (buyLinks) "Выберите том в описании тайтла." else "Откройте WebView."
+                throw IOException("ReManga · $volume продаётся целиком. $where После покупки обновите тайтл.")
+            }
+            val badge = locked.badge(PaidView.DATE, System.currentTimeMillis())
+            val where = if (buyLinks && locked.canBuy) "Нажмите номер главы в описании тайтла."
+                else "Проверьте доступ через WebView."
+            throw IOException("ReManga $badge. $where")
+        }
+        data.optJSONArray("pages")
+    }
+
+    private fun fromEx(id: Long): List<String> = readPages("ExManga") {
+        when (val response = ex("$EX/chapter?id=$id")) {
+            is JSONArray -> response
+            is JSONObject -> response.optJSONArray("pages")
             else -> null
         }
-        val locked = data?.paywall()
-        val pages = if (data == null || locked != null) {
-            if (exId == null || !useEx) {
-                if (data?.optInt("purchase_type") == 3) {
-                    val volume = data.text("tome").toIntOrNull()?.let { "Том $it" } ?: "Том"
-                    val where = if (buyLinks) "Откройте нужный том в описании тайтла или через WebView."
-                        else "Проверьте доступ через WebView."
-                    throw IOException("ReManga продаёт главы по томам. $volume. $where После покупки нажмите ⋯ → Обновить.")
-                }
-                val badge = locked?.badge(PaidView.DATE, System.currentTimeMillis()) ?: "[платно]"
-                val where = if (buyLinks && locked?.canBuy == true) "В описании нажмите номер главы в разделе «Купить»"
-                    else "Откройте WebView в карточке и проверьте доступ на сайте"
-                throw IOException("ReManga $badge. $where. После покупки нажмите ⋯ → Обновить.")
-            }
-            when (val response = ex("$EX/chapter?id=$exId")) {
-                is JSONArray -> response
-                is JSONObject -> response.optJSONArray("pages")
-                else -> null
-            }
-        } else data.optJSONArray("pages")
-        if (pages == null || pages.length() == 0) throw IOException("Нет доступных страниц главы")
+    }
+
+    private inline fun readPages(source: String, load: () -> JSONArray?): List<String> {
+        try {
+            val pages = load()
+            if (pages == null || pages.length() == 0)
+                throw IOException("$source не вернул страницы. Обновите тайтл и проверьте доступ.")
+            return pageUrls(pages)
+        } catch (_: java.io.InterruptedIOException) {
+            throw IOException("$source не ответил вовремя. Повторите попытку.")
+        } catch (_: java.net.UnknownHostException) {
+            throw IOException("Не удалось подключиться к $source. Проверьте сеть.")
+        } catch (_: JSONException) {
+            throw IOException("$source вернул неполные данные главы. Обновите тайтл.")
+        } catch (_: IllegalArgumentException) {
+            throw IOException("$source вернул неверную ссылку на страницу.")
+        }
+    }
+
+    private fun pageUrls(pages: JSONArray): List<String> {
         return buildList {
             fun addPart(part: JSONObject) {
                 val u = part.getString("link").toHttpUrl()

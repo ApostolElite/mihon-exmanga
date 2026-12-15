@@ -95,8 +95,9 @@ internal data class Entry(
     val branchId: Long = 0, val soldByVolume: Boolean = false,
 ) {
     val external get() = exId != null
-    val volumeKey get() = if (soldByVolume && branchId > 0 && volume.matches(volumeNumber))
+    val guideKey get() = if (branchId > 0 && volume.matches(volumeNumber))
         VolumeKey(branchId, volume) else null
+    val volumeKey get() = guideKey.takeIf { soldByVolume }
     fun label(view: PaidView, showExternalDate: Boolean, now: Long, showVolume: Boolean = true): String {
         val hasVolume = showVolume && volume.matches(volumeNumber)
         val chapter = when {
@@ -160,24 +161,49 @@ private fun StringBuilder.line(image: String, content: String) {
         .append(content).append("\n\n")
 }
 
-private data class VolumeLink(val key: VolumeKey, val price: String, val chapter: Entry)
+private fun shortfall(price: String?, balance: TitleBalance?): String {
+    val available = balance?.amount?.toBigDecimalOrNull() ?: return ""
+    val missing = price?.toBigDecimalOrNull()?.subtract(available) ?: return ""
+    if (missing.signum() <= 0) return ""
+    val value = missing.stripTrailingZeros().toPlainString()
+    val n = value.toLongOrNull()
+    val unit = if (n == null || (n % 10 == 1L && n % 100 != 11L)) "монеты" else "монет"
+    return "Не хватает " + value.replace('.', ',') + " " + unit
+}
 
-private fun StringBuilder.volumeLinks(base: String, entries: List<Entry>, offers: Map<VolumeKey, VolumeOffer>) {
-    val groups = entries.filter { it.volumeKey != null }.groupBy { it.volumeKey!! }
+private data class VolumeLink(val key: VolumeKey, val price: String, val chapter: Entry, val range: String)
+
+private fun StringBuilder.volumeLinks(base: String, entries: List<Entry>, offers: Map<VolumeKey, VolumeOffer>,
+    balance: TitleBalance?, guide: Boolean, buy: Boolean, buyExternal: Boolean) {
+    val groups = entries.filter { it.guideKey != null }.groupBy { it.guideKey!! }
+    val multiple = groups.keys.groupBy { it.branch }.filterValues { it.size > 1 }.keys
     val volumes = groups.mapNotNull { (key, rows) ->
         val offer = offers[key]
-        val closed = rows.filter { it.paywall != null }
-        if (closed.isEmpty() && offer?.bought != true) return@mapNotNull null
-        val first = closed.ifEmpty { rows }.minByOrNull { it.number.replace(',', '.').toDoubleOrNull() ?: Double.MAX_VALUE }!!
+        val closed = rows.filter { it.soldByVolume && it.paywall != null && (buyExternal || !it.external) }
+        val selling = buy && closed.isNotEmpty() && offer?.bought != true
+        val opened = rows.filter { it.paywall == null }
+        if (!selling && offer?.bought != true && (!guide || key.branch !in multiple || opened.isEmpty()))
+            return@mapNotNull null
+        fun order(entry: Entry) = entry.number.replace(',', '.').toDoubleOrNull() ?: Double.MAX_VALUE
+        val target = (if (selling) closed else opened.ifEmpty { rows }).minByOrNull(::order)!!
+        val range = if (guide && rows.all { it.number.matches(numericChapter) && it.number.length <= 8 }) {
+            val start = rows.minByOrNull(::order)!!.number
+            val end = rows.maxByOrNull(::order)!!.number
+            if (start == end) start else "$start–$end"
+        } else ""
         val price = when {
             offer?.bought == true -> "Куплено"
+            !selling -> ""
             offer?.price != null -> coins(offer.price) + " за том"
             else -> "Цена на сайте"
         }
-        VolumeLink(key, price, first)
+        VolumeLink(key, price, target, range)
     }
-    if (volumes.isEmpty() && entries.none { it.paywall != null }) return
-    line(ICON_COIN, "**[Тома на ReManga]($base/chapters)**")
+    val hasSale = buy && entries.any { it.soldByVolume && it.paywall != null && (buyExternal || !it.external) }
+    if (!hasSale && volumes.size < 2 && volumes.none { it.price.isNotEmpty() }) return
+    val heading = "**[Тома на ReManga]($base/chapters)**"
+    if (volumes.any { it.price.isNotEmpty() && it.price != "Куплено" }) line(ICON_COIN, heading)
+    else append(heading).append("\n\n")
     val branches = volumes.groupBy { it.key.branch }
     var left = 24
     for ((id, branch) in branches) {
@@ -190,11 +216,21 @@ private fun StringBuilder.volumeLinks(base: String, entries: List<Entry>, offers
                 append("[Все тома]($base/chapters)\n\n")
                 return
             }
-            append("**$price**\n\n")
-            val columns = if (items.any { it.key.number.length > 2 }) 3 else 4
+            if (price.isNotEmpty()) append("**$price**\n\n")
+            val offer = offers[items.first().key]
+            if (price.isNotEmpty() && offer?.bought == false) {
+                val gap = shortfall(offer.price, balance)
+                if (gap.isNotEmpty()) append(gap).append("\n\n")
+            }
+            val columns = when {
+                guide && items.any { it.range.length + it.key.number.length > 10 } -> 1
+                guide -> 2
+                items.any { it.key.number.length > 2 } -> 3
+                else -> 4
+            }
             for (row in items.chunked(columns)) {
-                val links = row.joinToString(" · ") { (key, _, chapter) ->
-                    "**[Том ${key.number}]($base/${chapter.id})**"
+                val links = row.joinToString(if (guide) "    " else " · ") { (key, _, chapter, range) ->
+                    "**[Том ${key.number}]($base/${chapter.id})**" + if (range.isEmpty()) "" else " ($range)"
                 }
                 if (left < row.size || length + links.length > 11_000) {
                     append("[Все тома]($base/chapters)\n\n")
@@ -207,7 +243,7 @@ private fun StringBuilder.volumeLinks(base: String, entries: List<Entry>, offers
     }
 }
 
-private fun StringBuilder.purchaseLinks(base: String, closed: List<Entry>, all: Boolean) {
+private fun StringBuilder.purchaseLinks(base: String, closed: List<Entry>, all: Boolean, balance: TitleBalance?) {
     val sale = closed.asReversed().filter { it.paywall?.canBuy == true }
     if (sale.isEmpty()) {
         line(ICON_COIN, "[Условия доступа на ReManga]($base/main)")
@@ -232,10 +268,12 @@ private fun StringBuilder.purchaseLinks(base: String, closed: List<Entry>, all: 
             val entry = sale.first()
             val price = entry.paywall?.cost()?.let { " · $it" }.orEmpty()
             line(ICON_COIN, "**${entry.link(true)}**$price")
+            shortfall(entry.paywall?.price, balance).takeIf { it.isNotEmpty() }?.let { append("$it\n\n") }
             shown++
         }
         compact && samePrice != null -> {
             line(ICON_COIN, "**Купить на ReManga** по $samePrice")
+            shortfall(sale.first().paywall?.price, balance).takeIf { it.isNotEmpty() }?.let { append("$it\n\n") }
             val perLine = if (sale.any { it.number.length > 3 }) 4 else 5
             for (row in sale.take(15).chunked(perLine)) {
                 val links = row.joinToString("  ·  ") { "**${it.link(false)}**" }
@@ -249,7 +287,8 @@ private fun StringBuilder.purchaseLinks(base: String, closed: List<Entry>, all: 
             line(ICON_COIN, "**Купить на ReManga**")
             for (entry in sale.take(8)) {
                 val price = entry.paywall?.cost()?.let { " · $it" }.orEmpty()
-                val link = entry.link(true) + price
+                val gap = shortfall(entry.paywall?.price, balance)
+                val link = entry.link(true) + price + if (gap.isEmpty()) "" else "  \n$gap"
                 if (length + link.length > 11_000) break
                 append(link).append("\n\n")
                 shown++
@@ -267,7 +306,7 @@ internal fun cardDescription(
     exFailed: Boolean = false, reFailed: Boolean = false, now: Long = System.currentTimeMillis(),
     guest: Boolean = false, buyExternal: Boolean = true,
     offers: Map<VolumeKey, VolumeOffer> = emptyMap(), balance: TitleBalance? = null,
-    allHidden: Boolean = false,
+    allHidden: Boolean = false, volumeGuide: Boolean = true,
 ): String? {
     val base = SITE + titlePath(dir).replace("(", "%28").replace(")", "%29")
     val text = StringBuilder()
@@ -311,11 +350,10 @@ internal fun cardDescription(
         }
     }
     if (showBuy) {
-        val volumes = entries.filter { it.soldByVolume && (buyExternal || !it.external) }
-        if (volumes.isNotEmpty()) text.volumeLinks(base, volumes, offers)
         val eligible = closed.filter { !it.soldByVolume && (buyExternal || !it.external) }
-        if (eligible.isNotEmpty()) text.purchaseLinks(base, eligible, all)
+        if (eligible.isNotEmpty()) text.purchaseLinks(base, eligible, all, balance)
     }
+    if (showBuy || volumeGuide) text.volumeLinks(base, entries, offers, balance, volumeGuide, showBuy, buyExternal)
     if (showHelp) text.line(ICON_SETTINGS, "**ExManga** → **⋯** → **Настройки**")
     return text.append(original.orEmpty()).toString().trimEnd().ifBlank { null }
 }
