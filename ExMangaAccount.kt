@@ -60,6 +60,7 @@ internal class ExMangaAccount(
 
     val cacheIdentity get() = session?.identity
     val hasSession get() = session != null
+    val verified get() = synchronized(this) { session != null && confirmed }
 
     @Synchronized fun status(): String {
         if (!enabled) return "Включите «Подключить ExManga»"

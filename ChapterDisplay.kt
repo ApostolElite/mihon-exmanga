@@ -92,7 +92,7 @@ internal data class Paywall(val until: Long?, val canBuy: Boolean, val price: St
 internal data class Entry(
     val id: Long, val number: String, val name: String, val group: String, val date: Long,
     val volume: String = "", val paywall: Paywall? = null, val exId: Long? = null,
-    val branchId: Long = 0, val soldByVolume: Boolean = false,
+    val branchId: Long = 0, val soldByVolume: Boolean = false, val viewed: Boolean = false,
 ) {
     val external get() = exId != null
     val guideKey get() = if (branchId > 0 && volume.matches(volumeNumber))
@@ -121,6 +121,7 @@ internal data class Entry(
                     paywall?.cost()?.let { append(" · ").append(it) }
                 }
             }
+            if (viewed) append("\n[Прочитано на ReManga]")
             if (name.isNotBlank()) append(if (badge != null) "\n" else " ").append(name)
         }
     }
@@ -306,7 +307,8 @@ internal fun cardDescription(
     exFailed: Boolean = false, reFailed: Boolean = false, now: Long = System.currentTimeMillis(),
     guest: Boolean = false, buyExternal: Boolean = true,
     offers: Map<VolumeKey, VolumeOffer> = emptyMap(), balance: TitleBalance? = null,
-    allHidden: Boolean = false, volumeGuide: Boolean = true,
+    allHidden: Boolean = false, volumeGuide: Boolean = true, hideLocked: Boolean = false,
+    shelf: String? = null,
 ): String? {
     val base = SITE + titlePath(dir).replace("(", "%28").replace(")", "%29")
     val text = StringBuilder()
@@ -325,7 +327,10 @@ internal fun cardDescription(
             val count = if (total == 0) "нет глав" else "открыто ${total - closed.size} из $total"
             text.line(ICON_REMANGA, "**ReManga**   $count")
         }
-        if (allHidden) text.append("Все главы скрыты фильтром. В настройках «Платные главы ReManga» выберите «Дата и остаток времени».\n\n")
+        if (allHidden) text.append("Все главы скрыты фильтром. Если виден старый список, нажмите ⋯ → Обновить.\n\n")
+        val readCount = entries.count { it.viewed }
+        val account = listOfNotNull(shelf, if (readCount > 0) "Прочитано на сайте · $readCount" else null)
+        if (account.isNotEmpty()) text.append(account.joinToString("  ·  ")).append("\n\n")
         if (useEx) {
             val ex = when {
                 exFailed -> "нет ответа"
@@ -337,7 +342,7 @@ internal fun cardDescription(
         // Every paid ReManga chapter has its own schedule even if ExManga lists it.
         val next = closed.filter { (it.paywall?.until ?: 0) > now && it.number.matches(numericChapter) }
             .minByOrNull { it.paywall!!.until!! }
-        if (next != null && !reFailed) {
+        if (next != null && !reFailed && !hideLocked) {
             val end = Instant.ofEpochMilli(next.paywall!!.until!!).atZone(moscow)
             val date = when {
                 end.year != Instant.ofEpochMilli(now).atZone(moscow).year -> "dd.MM.yyyy"
@@ -349,11 +354,14 @@ internal fun cardDescription(
             text.line(ICON_CALENDAR, "Гл. ${next.number} бесплатно с **$formatted**")
         }
     }
-    if (showBuy) {
+    if (showBuy && !hideLocked) {
         val eligible = closed.filter { !it.soldByVolume && (buyExternal || !it.external) }
         if (eligible.isNotEmpty()) text.purchaseLinks(base, eligible, all, balance)
     }
-    if (showBuy || volumeGuide) text.volumeLinks(base, entries, offers, balance, volumeGuide, showBuy, buyExternal)
+    if (volumeGuide || (showBuy && !hideLocked)) {
+        val guide = if (hideLocked) entries.filter { it.paywall == null && !it.external } else entries
+        text.volumeLinks(base, guide, offers, balance, volumeGuide, showBuy && !hideLocked, buyExternal)
+    }
     if (showHelp) text.line(ICON_SETTINGS, "**ExManga** → **⋯** → **Настройки**")
     return text.append(original.orEmpty()).toString().trimEnd().ifBlank { null }
 }

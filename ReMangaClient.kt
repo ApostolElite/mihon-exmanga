@@ -6,6 +6,8 @@ import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONException
 import org.json.JSONObject
 import java.io.IOException
@@ -138,6 +140,57 @@ internal class ReMangaClient(
             // guest, rebuilding the URL without user_data. Never retry a write.
             if (token == browserToken()) last = Check(fingerprint(token), State.REJECTED)
             request(target, null, transport)
+        }
+    }
+
+    private fun signedIn(identity: List<Byte>?): String {
+        val token = browserToken() ?: throw LoginRequired(SIGN_IN)
+        if (state(token) == State.REJECTED) throw LoginRequired(REJECTED)
+        if (identity != fingerprint(token).toList()) throw LoginRequired("Сеанс изменился. Откройте тайтл заново.")
+        return token
+    }
+
+    // Private requests must never fall back to the public catalog.
+    fun personalCatalog(url: HttpUrl, identity: List<Byte>?) =
+        request(url, signedIn(identity), api)
+
+    fun shelves(identity: List<Byte>? = cacheIdentity()): List<Shelf> {
+        val token = signedIn(identity)
+        val data = request("$API/users/current/".toHttpUrl(), token, checkClient)
+        val id = (data.optJSONObject("content") ?: data.optJSONObject("user") ?: data).optLong("id")
+        if (id <= 0) throw IOException("Не удалось определить профиль ReManga.")
+        val response = request("$API/users/$id/user_bookmarks/".toHttpUrl(), signedIn(identity), checkClient)
+        val items = response.optJSONArray("results") ?: response.optJSONArray("content")
+            ?: throw IOException("Не удалось загрузить полки ReManga.")
+        return items.objects().mapNotNull { item ->
+            val name = item.text("name")
+            val key = item.optLong("id", -1)
+            if (name.isBlank() || key < 0) null else Shelf(key, name)
+        }.distinctBy { it.id }
+    }
+
+    fun save(identity: List<Byte>, action: SiteChange) {
+        val token = signedIn(identity)
+        val (path, body) = when (action) {
+            is SiteChange.Bookmark -> "users/bookmarks" to JSONObject()
+                .put("title", action.title).put("type", action.shelf.id)
+            is SiteChange.Read -> "activity/views" to JSONObject()
+                .put("chapter_ids", org.json.JSONArray(action.ids))
+        }
+        val payload = body.toString().toRequestBody("application/json".toMediaType())
+        val req = Request.Builder().url("https://api.remanga.org/api/$path/").headers(headers)
+            .removeHeader("Cookie").header("Authorization", "Bearer $token")
+            .header("Accept", "application/json").header("x-client-name", "web")
+            .header("Cache-Control", "no-store").post(payload).build()
+        checkClient.newBuilder().retryOnConnectionFailure(false).build().newCall(req).execute().use {
+            if (it.code == 401) throw LoginRequired(REJECTED)
+            if (!it.isSuccessful) throw IOException("ReManga отклонила изменение (HTTP ${it.code}).")
+            val raw = it.body?.string().orEmpty().trim()
+            if (raw.isNotEmpty()) {
+                val result = JSONObject(raw)
+                if (!result.optBoolean("success", true) || !result.isNull("error") || !result.isNull("errors"))
+                    throw IOException("Сайт не подтвердил изменение.")
+            }
         }
     }
 

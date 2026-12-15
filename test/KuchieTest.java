@@ -164,6 +164,55 @@ class KuchieTest {
         System.out.println("Kuchie restart test passed " + phase);
     }
 
+    private static int writes;
+
+    private static JsonNode choose(String apk, JsonNode settings, String key, int index) throws Exception {
+        JsonNode values = pref(settings, key).at("/listPreference/entryValues");
+        if (values.size() <= index) throw new AssertionError(key + " missing option " + index + " " + values);
+        return invoke(apk, """
+            {"method":"setPreferenceManga","preferences":[
+              {"key":"%s","listPreference":{"valueIndex":%d,"entryValues":%s}},
+              {"key":"__mangayomi_bridge_context__","changedPreferenceKey":"%s"}]}
+            """.formatted(key, index, values, key));
+    }
+
+    private static void testSync(String apk) throws Exception {
+        var filters = invoke(apk, """
+            {"method":"filtersManga"}
+            """);
+        if (!filters.toString().contains("Манхва") || !filters.toString().contains("Категории"))
+            throw new AssertionError("Missing groups");
+        var result = invoke(apk, """
+            {"method":"getSearchManga","page":2,"search":"Поиск","filterList":[
+              {"name":"Полка ReManga по названию","type":"Text","stateString":"читаю"},
+              {"name":"Рейтинг от","type":"Text","stateString":"8,5"},
+              {"name":"Сортировка","type":"Select","stateInt":3},
+              {"name":"Тип","type":"Group","stateList":[{"name":"Манхва","stateInt":1},{"name":"Манга","stateInt":2}]},
+              {"name":"Жанры","type":"Group","stateList":[{"name":"Экшен","stateInt":1},{"name":"Фэнтези","stateInt":1}]}
+            ]}
+            """);
+        if (!result.toString().contains("/manga/demo")) throw new AssertionError(result);
+        var selected = choose(apk, invoke(apk, SETTINGS), "re_title", 1);
+        var pending = choose(apk, selected, "re_shelf", 1);
+        if (writes != 0 || !pending.toString().contains("Подтвердить")) throw new AssertionError("Preview");
+        choose(apk, pending, "re_send", 1);
+        choose(apk, pending, "re_send", 1);
+        if (writes != 1) throw new AssertionError("Bookmark replay");
+        var invalid = change(apk, "re_read", "3-4");
+        if (!invalid.toString().contains("не найдена")) throw new AssertionError("Missing chapter");
+        var preview = change(apk, "re_read", "2.5, 3-3, 3");
+        if (writes != 1 || !preview.toString().contains("Прочитано (1)")) throw new AssertionError("Read preview");
+        choose(apk, preview, "re_send", 1);
+        if (writes != 2) throw new AssertionError("Read count");
+        if (!change(apk, "re_read", "3").toString().contains("уже прочитаны"))
+            throw new AssertionError("A successful change should not be offered again");
+        var stale = choose(apk, invoke(apk, SETTINGS), "re_shelf", 2);
+        toggle(apk, "re_web", false);
+        choose(apk, stale, "re_send", 1);
+        toggle(apk, "re_web", true);
+        if (writes != 2) throw new AssertionError("Write after logout");
+    }
+
     private static void testReManga(NetworkHelper network, String apk) throws Exception {
         var jar = network.getCookieJar();
         jar.clear();
@@ -202,6 +251,8 @@ class KuchieTest {
         if (invoke(apk, """
             {"method":"getPageList","chapterData":{"url":"/manga/demo/789","name":"Member"}}
             """).toString().contains("browser")) throw new AssertionError("Session in page response");
+        if (!chapters.toString().contains("Прочитано на ReManga")) throw new AssertionError("No read marker");
+        testSync(apk);
         for (boolean web : new boolean[]{false, true}) {
             invoke(apk, """
                 {"method":"setPreferenceManga","preferences":[
@@ -306,6 +357,8 @@ class KuchieTest {
         var choices = pref(preferences,"paid_view").path("listPreference");
         if (choices.path("valueIndex").asInt(-1) != 0 || choices.path("entryValues").size() != 5)
             throw new AssertionError(choices);
+        String locked = list.replace("/manga/paid", "/manga/hidden");
+        if (invoke(apk, locked).size()!=38) throw new AssertionError("Initial paid list");
         for (int i : new int[]{1, 2, 3, 4, 0}) {
             var changed = invoke(apk, """
                 {"method":"setPreferenceManga","preferences":[
@@ -317,12 +370,17 @@ class KuchieTest {
             var rows = invoke(apk, list);
             String top = rows.at("/0/name").asText();
             if (i == 4) {
-                if (rows.size() != 3 || !top.equals("Глава 40 [ExManga]")) throw new AssertionError(rows);
+                if (rows.size() != 2 || !top.equals("Глава 39")) throw new AssertionError(rows);
                 String hidden = details.replace("/manga/paid", "/manga/hidden");
+                var card = invoke(apk, hidden).path("description").asText();
+                if (card.contains("[Том ") || !card.contains("0 из 38")) throw new AssertionError("Hidden volume links");
+                var empty = invoke(apk, locked);
+                if (!empty.isArray() || empty.size() != 0) throw new AssertionError("Expected [] " + empty);
                 if (!invoke(apk, hidden).path("description").asText().contains("Все главы скрыты фильтром")
                     || invoke(apk, details).path("description").asText().contains("Все главы скрыты фильтром"))
                     throw new AssertionError("Wrong empty list explanation");
-            } else if (rows.size() != 4 || top.contains("до ") != (i == 0 || i == 1)
+            } else if (i == 0 && invoke(apk, locked).size() != 38) throw new AssertionError("Restore paid list");
+            else if (rows.size() != 4 || top.contains("до ") != (i == 0 || i == 1)
                     || top.contains("ост.") != (i == 0 || i == 2)
                     || !rows.at("/0/url").equals(data.at("/0/url"))) throw new AssertionError(rows);
         }
@@ -363,12 +421,15 @@ class KuchieTest {
                 {"dir":"hidden","branches":[{"id":101}]}
                 """;
             case "/api/v2/titles/demo/" -> """
-                {"dir":"demo","branches":[{"id":42}]}
+                {"id":91,"dir":"demo","branches":[{"id":42}]}
                 """;
             case "/api/v2/titles/chapters/" -> {
-                if ("101".equals(url.queryParameter("branch_id"))) yield """
-                    {"results":[{"id":987,"chapter":"1","is_paid":true}]}
-                    """;
+                if ("101".equals(url.queryParameter("branch_id"))) {
+                    var hidden = json.createArrayNode();
+                    for (int i=0; i<38; i++) hidden.addObject().put("id", 987+i).put("chapter", String.valueOf(i))
+                        .put("tome", i/4+1).put("is_paid", true).put("purchase_type", 3);
+                    yield json.createObjectNode().putNull("next").set("results", hidden).toString();
+                }
                 if ("99".equals(url.queryParameter("branch_id"))) {
                     paidLoads++;
                     yield """
@@ -425,11 +486,25 @@ class KuchieTest {
                     .code(valid ? 200 : 401).message("mock")
                     .body(ResponseBody.create(reply, MediaType.get("application/json"))).build();
             }
-            if (!request.method().equals("GET")) throw new AssertionError("Unexpected write");
+
             String auth = request.header("Authorization");
             String path = request.url().encodedPath();
             boolean member = "Bearer demo+browser".equals(auth);
             boolean expired = "Bearer expired".equals(auth);
+            if (!request.method().equals("GET")) {
+                if (!member || !"api.remanga.org".equals(request.url().host()) || !request.method().equals("POST")
+                    || request.header("Cookie") != null) throw new AssertionError("Unexpected write");
+                var buf = new okio.Buffer();
+                request.body().writeTo(buf);
+                var body = json.readTree(buf.readUtf8());
+                if (writes == 0 && path.equals("/api/users/bookmarks/") && body.path("type").asInt()==15
+                    && body.path("title").asInt()==91) writes++;
+                else if (writes == 1 && path.equals("/api/activity/views/") && body.at("/chapter_ids/0").asInt()==789
+                    && body.path("chapter_ids").size()==1) writes++;
+                else throw new AssertionError("Unexpected request " + path + body);
+                return new Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
+                    .code(204).message("OK").body(ResponseBody.create("", MediaType.get("application/json"))).build();
+            }
             if (request.url().host().equals("exmanga.org")) {
                 if (request.header("Cookie") != null) throw new AssertionError("Unexpected cookies");
                 if (auth != null && !"Bearer fixture-session".equals(auth))
@@ -465,6 +540,23 @@ class KuchieTest {
             String body;
             if (restricted) {
                 body = "{}";
+            } else if (path.equals("/api/v2/users/5/user_bookmarks/")) {
+                if (!member) throw new AssertionError("Guest shelves");
+                body = """
+                    {"results":[{"id":15,"name":"Читаю"},{"id":16,"name":"В планах"}]}
+                    """;
+            } else if (path.equals("/api/v2/search/catalog/")) {
+                var u = request.url();
+                if (!member || !"15".equals(u.queryParameter("bookmarks"))
+                    || !"2".equals(u.queryParameter("types")) || !"1".equals(u.queryParameter("exclude_types"))
+                    || !u.queryParameterValues("genres").containsAll(java.util.List.of("2","38"))
+                    || !"genres".equals(u.queryParameter("unstrict_search_fields"))
+                    || !"8.5".equals(u.queryParameter("rating_gte")) || !"2".equals(u.queryParameter("page"))
+                    || !"-rating".equals(u.queryParameter("ordering")) || !"Поиск".equals(u.queryParameter("search")))
+                    throw new AssertionError(u);
+                body = """
+                    {"results":[{"dir":"demo","main_name":"Demo"}],"next":null}
+                    """;
             } else if (path.equals("/api/v2/users/current/")) {
                 if (!member) throw new AssertionError("Not signed in");
                 checks++;
@@ -477,7 +569,7 @@ class KuchieTest {
                     throw new AssertionError("Wrong chapter query");
                 body = member ? """
                     {"results":[{"id":789,"chapter":"3","is_paid":true,"is_bought":true},
-                                {"id":123,"chapter":"2.5","is_paid":false}],"next":null}
+                                {"id":123,"chapter":"2.5","is_paid":false,"viewed":true}],"next":null}
                     """ : fixture(request.url());
             } else if (path.equals("/api/v2/titles/chapters/789/")) {
                 if (!member) throw new AssertionError("Not signed in for page list");

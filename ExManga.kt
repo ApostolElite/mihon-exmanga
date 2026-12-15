@@ -71,15 +71,17 @@ class ExManga : HttpSource(), ConfigurableSource {
         }
     }
 
-    private class Shelf : Filter.CheckBox("Мои закладки ExManga (нужен вход)")
-    override fun getFilterList() = FilterList(
-        Filter.Header("Вход и главы в каталоге → ⋯ → Настройки"),
-        Shelf(),
-    )
+    private val actions by lazy { ReMangaActions(remanga) {
+        for (slot in slots) synchronized(slot) { slot.value = null }
+    } }
+    override fun getFilterList() = catalogFilters()
     override suspend fun getPopularManga(page: Int) = listing(page,"","-score")
     override suspend fun getLatestUpdates(page: Int) = listing(page,"","-chapter_date")
     override suspend fun getSearchManga(page: Int, query: String, filters: FilterList): MangasPage {
-        if (filters.filterIsInstance<Shelf>().any { it.state }) return withContext(Dispatchers.IO) {
+        val url = "$API/search/catalog/".toHttpUrl().newBuilder()
+        val identity = remanga.cacheIdentity()
+        val filtered = withContext(Dispatchers.IO) { filters.catalogQuery(url, remanga, identity) }
+        if (filters.filterIsInstance<ExShelf>().any { it.state }) return withContext(Dispatchers.IO) {
             if (!account.hasSession) throw IOException("Откройте ⋯ → Настройки в каталоге ExManga. Введите почту и пароль.")
             val skip = (page - 1) * 50
             val data = account.get("$EX/bookmark?skip=$skip&take=50") as JSONObject
@@ -91,10 +93,19 @@ class ExManga : HttpSource(), ConfigurableSource {
         if (input.startsWith("$SITE/manga/")) {
             val dir = input.toHttpUrl().pathSegments[1]
             val item = SManga.create().apply {
-                url = titlePath(dir)
+                this.url = titlePath(dir)
                 title = dir.replace('-', ' ')
             }
             return MangasPage(if (page == 1) listOf(item) else emptyList(), false)
+        }
+        if (filtered) return withContext(Dispatchers.IO) {
+            url.addQueryParameter("count", "30").addQueryParameter("page", page.toString())
+            if (input.isNotEmpty()) url.addQueryParameter("search", input)
+            val target = url.build()
+            val data = if (target.queryParameter("bookmarks") != null || target.queryParameter("exclude_bookmarks") != null)
+                remanga.personalCatalog(target, identity) else re(target.toString())
+            val rows = data.getJSONArray("results").objects()
+            MangasPage(rows.map(::manga), rows.isNotEmpty() && !data.isNull("next"))
         }
         return listing(page,input,"-score")
     }
@@ -174,16 +185,27 @@ class ExManga : HttpSource(), ConfigurableSource {
         if (!fetchDetails && !fetchChapters) return@withContext SMangaUpdate(manga, chapters)
         val dir = getMangaUrl(manga).toHttpUrl().pathSegments.last()
         val all = prefs.getBoolean("all", false)
-        val useEx = enabled
-        val (data, entries, loginError, exFailed) = load(dir, all, useEx, fetchDetails, fetchChapters)
+        val view = paidView
+        val hide = view == PaidView.HIDE
+        // A guest cannot use the advertised ExManga copies. In hide mode
+        // don't make a second network request that can stall a refresh.
+        val useEx = enabled && (!hide || account.hasSession)
+        val identity = remanga.cacheIdentity()
+        val (data, raw, loginError, exFailed) = load(dir, all, useEx, fetchDetails, fetchChapters)
         val info = if (fetchDetails && data != null) manga(data).apply { initialized = true } else manga
         val now = System.currentTimeMillis()
-        val view = paidView
-        val visible = if (view == PaidView.HIDE) entries.filter { it.paywall == null || it.external } else entries
+        val showRead = prefs.getBoolean("re_marks", true)
+        val entries = if (showRead) raw else raw.map { if (it.viewed) it.copy(viewed = false) else it }
+        // ExManga can advertise chapters to guests without returning any pages.
+        val signedEx = useEx && account.verified
+        val visible = if (!hide) entries else entries.filter {
+            if (it.external) signedEx else it.paywall == null
+        }
         if (fetchDetails) {
+            if (data != null && loginError == null) actions.remember(data.optLong("id"), info.title, raw, identity)
             val original = if (loginError != null) "Откройте WebView, войдите на ReManga и нажмите ⋯ → Обновить."
                 else info.description
-            val showBuy = prefs.getBoolean("buy_links", true)
+            val showBuy = !hide && prefs.getBoolean("buy_links", true)
             val buyExternal = prefs.getBoolean("buy_ex", true)
             val offers = if (showBuy) reader.offers(entries.filter { buyExternal || !it.external }) else emptyMap()
             // Never reuse a balance from a cached description or an earlier profile check.
@@ -193,7 +215,9 @@ class ExManga : HttpSource(), ConfigurableSource {
                 showBuy, useEx, exFailed, loginError != null, now,
                 guest = useEx && !account.hasSession, buyExternal = buyExternal, offers = offers, balance = balance,
                 allHidden = entries.isNotEmpty() && visible.isEmpty(),
-                volumeGuide = prefs.getBoolean("volume_guide", true))
+                volumeGuide = prefs.getBoolean("volume_guide", true), hideLocked = hide,
+                shelf = if (showRead && identity != null && (data?.optLong("bookmark_type") ?: 0) > 0)
+                    "В закладках ReManga" else null)
         }
         val showExDate = prefs.getBoolean("ex_date", true)
         val showVolume = prefs.getBoolean("show_volume", true)
@@ -247,7 +271,7 @@ class ExManga : HttpSource(), ConfigurableSource {
                     prefs.edit().putBoolean(k,v as Boolean).apply()
                     if (k == "ex" && !v) account.signOut()
                     if (k == REMEMBER_EX) account.updatePersistence()
-                    if (k == RE_WEB) remanga.resetCheck()
+                    if (k == RE_WEB) { remanga.resetCheck(); actions.resetSession() }
                     if (k == "ex" || k == RE_WEB || k == REMEMBER_EX) refreshLogin?.invoke()
                     true
                 }
@@ -278,6 +302,8 @@ class ExManga : HttpSource(), ConfigurableSource {
             screen.addPreference(check)
             refreshRe()
             toggle("card_balance", "Баланс в карточке", "Первая строка под WebView. Сумма видна до обновления тайтла.")
+            toggle("re_marks", "Отметки ReManga", "Прочитанные главы и закладка сайта в карточке. Обновите тайтл.")
+            actions.settings(screen)
             refreshLogin = { refreshEx(); refreshRe() }
         }
         screen.addPreference(ListPreference(ctx).apply {

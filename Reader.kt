@@ -94,7 +94,8 @@ internal class Reader(val re: (String) -> JSONObject, val ex: (String) -> Any) {
                     val num = row.text("chapter").ifBlank { row.text("index") }
                     result[id] = Entry(id, num, row.text("name"), team.ifBlank { "Ветка $branchId" },
                         timestamp(row.text("upload_date")) ?: 0L, row.text("tome"), row.paywall(),
-                        branchId = branchId, soldByVolume = row.optInt("purchase_type") == 3)
+                        branchId = branchId, soldByVolume = row.optInt("purchase_type") == 3,
+                        viewed = row.optBoolean("viewed"))
                 }
                 if (rows.isEmpty() || data.isNull("next")) break
                 val next = data.text("next")
