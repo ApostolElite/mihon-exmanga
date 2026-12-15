@@ -19,12 +19,18 @@ if not jar.is_file():
 if hashlib.sha256(jar.read_bytes()).hexdigest() != expected:
     sys.exit(f"Invalid Kuchie runtime checksum: {jar}")
 
+def run_test(test, home, *args):
+    subprocess.run([
+        "java", f"-Duser.home={home}", f"-Dsuwayomi.tachidesk.config.server.rootDir={home}",
+        "-cp", jar, root / "test" / test, apk, home, *args,
+    ], cwd=home, check=True, timeout=60)
+
+with tempfile.TemporaryDirectory() as home:
+    run_test("CatalogKuchieTest.java", home)
+
 with tempfile.TemporaryDirectory() as home:
     for phase in ("", "restore", "expire", "forget", "guest"):
-        subprocess.run([
-            "java", f"-Duser.home={home}", f"-Dsuwayomi.tachidesk.config.server.rootDir={home}",
-            "-cp", jar, root / "test/KuchieTest.java", apk, home, *([phase] if phase else []),
-        ], cwd=home, check=True, timeout=60)
+        run_test("KuchieTest.java", home, *([phase] if phase else []))
         for settings in Path(home).rglob("*.xml"):
             data = settings.read_bytes()
             if any(raw in data for raw in (b"fixture-session", b"test-only", b"demo@example.invalid")):

@@ -124,6 +124,18 @@ internal class ReMangaClient(
         return outcome.balance
     }
 
+    fun catalogTaxonomy(): CatalogTaxonomy {
+        // Public site controls; never forward browser cookies, authorisation or
+        // personalised request headers to the weekly metadata request.
+        val req = Request.Builder().url("$SITE/catalog?_rsc")
+            .header("RSC", "1").header("Accept", "text/x-component").build()
+        return optionalClient.newBuilder().followRedirects(false).build().newCall(req).execute().use {
+            if (!it.isSuccessful || it.header("Content-Type")?.startsWith("text/x-component") != true)
+                throw IOException("ReManga: справочник недоступен.")
+            CatalogTaxonomy.fromCatalogFlight(it.peekBody(2L * 1024 * 1024).string())
+        }
+    }
+
     fun get(url: String): JSONObject {
         val target = url.toHttpUrl()
         val token = browserToken()?.takeUnless { state(it) == State.REJECTED }
@@ -154,19 +166,51 @@ internal class ReMangaClient(
     fun personalCatalog(url: HttpUrl, identity: List<Byte>?) =
         request(url, signedIn(identity), api)
 
-    fun shelves(identity: List<Byte>? = cacheIdentity()): List<Shelf> {
+    private val shelfLock = Any()
+    private data class ShelfSnapshot(val identity: List<Byte>, val created: Long, val rows: List<Shelf>)
+    @Volatile private var shelfSnapshot: ShelfSnapshot? = null
+
+    // In-memory only and scoped to the current WebView session. No account data
+    // shares the public catalog's metadata cache.
+    fun visibleShelves(): List<Shelf> {
+        val identity = cacheIdentity() ?: return emptyList()
+        return try {
+            shelves(identity).filter { it.id > 0 }
+        } catch (_: IOException) {
+            shelfSnapshot?.takeIf { it.identity == identity }?.rows.orEmpty().filter { it.id > 0 }
+        } catch (_: JSONException) {
+            shelfSnapshot?.takeIf { it.identity == identity }?.rows.orEmpty().filter { it.id > 0 }
+        }
+    }
+
+    fun shelves(identity: List<Byte>? = cacheIdentity()): List<Shelf> = synchronized(shelfLock) {
         val token = signedIn(identity)
-        val data = request("$API/users/current/".toHttpUrl(), token, checkClient)
+        val now = System.nanoTime()
+        shelfSnapshot?.takeIf { it.identity == identity && now - it.created in 0..60_000_000_000L }
+            ?.let { return@synchronized it.rows }
+        val data = request("$API/users/current/".toHttpUrl(), token, optionalClient)
         val id = (data.optJSONObject("content") ?: data.optJSONObject("user") ?: data).optLong("id")
         if (id <= 0) throw IOException("Не удалось определить профиль ReManga.")
-        val response = request("$API/users/$id/user_bookmarks/".toHttpUrl(), signedIn(identity), checkClient)
+        val response = request("$API/users/$id/user_bookmarks/".toHttpUrl(), signedIn(identity), optionalClient)
         val items = response.optJSONArray("results") ?: response.optJSONArray("content")
-            ?: throw IOException("Не удалось загрузить полки ReManga.")
-        return items.objects().mapNotNull { item ->
-            val name = item.text("name")
+            ?: throw IOException("Не удалось загрузить разделы закладок ReManga.")
+        val rows = items.objects().mapNotNull { item ->
+            val name = item.text("name").trim()
             val key = item.optLong("id", -1)
             if (name.isBlank() || key < 0) null else Shelf(key, name)
         }.distinctBy { it.id }
+        signedIn(identity)
+        shelfSnapshot = ShelfSnapshot(checkNotNull(identity), System.nanoTime(), rows)
+        rows
+    }
+
+    fun shelfPreview(shelf: Shelf, identity: List<Byte>): List<JSONObject> {
+        val target = "$API/search/catalog/".toHttpUrl().newBuilder()
+            .addQueryParameter("bookmarks", shelf.id.toString())
+            .addQueryParameter("ordering", "-chapter_date")
+            .addQueryParameter("count", "3").addQueryParameter("page", "1").build()
+        return request(target, signedIn(identity), optionalClient).getJSONArray("results")
+            .objects().filter { it.text("dir").isNotBlank() }.take(3)
     }
 
     fun save(identity: List<Byte>, action: SiteChange) {

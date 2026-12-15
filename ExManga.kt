@@ -17,6 +17,8 @@ import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.online.HttpSource
 import eu.kanade.tachiyomi.source.model.*
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -74,21 +76,65 @@ class ExManga : HttpSource(), ConfigurableSource {
     private val actions by lazy { ReMangaActions(remanga) {
         for (slot in slots) synchronized(slot) { slot.value = null }
     } }
-    override fun getFilterList() = catalogFilters()
-    override suspend fun getPopularManga(page: Int) = listing(page,"","-score")
+    private val taxonomyCache by lazy {
+        CatalogTaxonomyCache(
+            Injekt.get<Application>().getSharedPreferences("exmanga_taxonomy_$id", Context.MODE_PRIVATE),
+            remanga::catalogTaxonomy,
+        )
+    }
+    override fun getFilterList(): FilterList {
+        val taxonomy = taxonomyCache.current()
+        return catalogFilters(remanga.visibleShelves(), taxonomy)
+    }
+
+    private data class HomePreview(val identity: List<Byte>, val urls: Set<String>)
+    @Volatile private var homePreview: HomePreview? = null
+
+    override suspend fun getPopularManga(page: Int): MangasPage = withContext(Dispatchers.IO) {
+        val identity = remanga.cacheIdentity()
+        if (identity == null) {
+            homePreview = null
+            return@withContext listing(page, "", "-score")
+        }
+        if (page != 1) {
+            val catalog = listing(page, "", "-score")
+            val seen = homePreview?.takeIf { it.identity == identity && remanga.cacheIdentity() == identity }
+                ?.urls.orEmpty()
+            return@withContext MangasPage(catalog.mangas.filterNot { it.url in seen }, catalog.hasNextPage)
+        }
+        val public = async { listing(page, "", "-score") }
+        val previews = async {
+            val shelves = try {
+                remanga.shelves(identity)
+            } catch (_: IOException) {
+                emptyList()
+            } catch (_: org.json.JSONException) {
+                emptyList()
+            }
+            shelves.filter { it.id > 0 }.take(8).map { shelf ->
+                async {
+                    val rows = try {
+                        remanga.shelfPreview(shelf, identity)
+                    } catch (_: IOException) {
+                        emptyList()
+                    } catch (_: org.json.JSONException) {
+                        emptyList()
+                    }
+                    rows.map { manga(it).apply { title = "${shelf.name} · $title" } }
+                }
+            }.awaitAll().flatten().distinctBy { it.url }.take(24)
+        }
+        val catalog = public.await()
+        val bookmarked = previews.await().takeIf { remanga.cacheIdentity() == identity }.orEmpty()
+        val seen = bookmarked.mapTo(hashSetOf()) { it.url }
+        homePreview = HomePreview(identity, seen)
+        MangasPage(bookmarked + catalog.mangas.filterNot { it.url in seen }, catalog.hasNextPage)
+    }
     override suspend fun getLatestUpdates(page: Int) = listing(page,"","-chapter_date")
     override suspend fun getSearchManga(page: Int, query: String, filters: FilterList): MangasPage {
         val url = "$API/search/catalog/".toHttpUrl().newBuilder()
         val identity = remanga.cacheIdentity()
         val filtered = withContext(Dispatchers.IO) { filters.catalogQuery(url, remanga, identity) }
-        if (filters.filterIsInstance<ExShelf>().any { it.state }) return withContext(Dispatchers.IO) {
-            if (!account.hasSession) throw IOException("Откройте ⋯ → Настройки в каталоге ExManga. Введите почту и пароль.")
-            val skip = (page - 1) * 50
-            val data = account.get("$EX/bookmark?skip=$skip&take=50") as JSONObject
-            val items = data.getJSONArray("result").objects().filter { it.optInt("type") > 0 }
-                .mapNotNull { it.optJSONObject("manga") }.filter { it.text("dir").isNotBlank() }
-            MangasPage(items.map(::manga), skip + 50 < data.getInt("total"))
-        }
         val input = query.trim()
         if (input.startsWith("$SITE/manga/")) {
             val dir = input.toHttpUrl().pathSegments[1]
