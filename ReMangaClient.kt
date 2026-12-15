@@ -85,6 +85,19 @@ internal class ReMangaClient(
 
     fun balance(): String? = browserToken()?.let(::currentCheck)?.balance
 
+    fun titleBalance(): TitleBalance {
+        if (!useBrowser()) return TitleBalance(hint = "Сеанс ReManga выключен")
+        val token = browserToken() ?: return TitleBalance(hint = "Войдите через WebView")
+        val amount = checkLogin(forCard = true)
+        if (token != browserToken()) return TitleBalance(hint = "Обновите карточку")
+        if (amount != null) return TitleBalance(amount)
+        return when (state(token)) {
+            State.REJECTED -> TitleBalance(hint = "Повторите вход в WebView")
+            State.CONFIRMED -> TitleBalance(hint = "Нет данных от ReManga")
+            else -> TitleBalance(hint = "Повторите обновление")
+        }
+    }
+
     fun checkLogin(forCard: Boolean = false): String? {
         val token = browserToken() ?: run { resetCheck(); return null }
         if (forCard && state(token) == State.REJECTED) return null

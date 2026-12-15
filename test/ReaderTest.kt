@@ -126,7 +126,11 @@ fun main(args: Array<String>) {
     check(books[2].label(PaidView.BOTH, true, now).startsWith("Том 2 · Гл. 3.2 [ExManga]"))
     check(books[3].label(PaidView.BOTH, true, now).startsWith("Том 1 · Глава 3.1"))
     check(books[0].paywall == null && "платный том" in books[1].label(PaidView.BOTH, true, now))
-    val sale = cardDescription(null, "a", books, false, false, offers = offers, balance = "0")!!
+    val sale = cardDescription(null, "a", books, false, false, offers = offers, balance = TitleBalance("0"))!!
+    check("Баланс ReManga" in sale.lineSequence().first() && "0 монет" in sale.lineSequence().first())
+    val onlyBalance = cardDescription("Сюжет", "a", emptyList(), false, false, showSummary = false,
+        showBuy = false, balance = TitleBalance("579"))!!
+    check("579 монет" in onlyBalance.lineSequence().first() && onlyBalance.endsWith("Сюжет"))
     check("579 монет за том" in sale && "549 монет за том" in sale && "555 монет" !in sale)
     check("[Том 1]($SITE/manga/a/11)" in sale && "[Том 2]($SITE/manga/a/13)" in sale)
     check("Куплено" in sale && "Купить главу" !in sale && "0 монет" in sale)

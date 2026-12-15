@@ -178,27 +178,27 @@ class ExManga : HttpSource(), ConfigurableSource {
         val (data, entries, loginError, exFailed) = load(dir, all, useEx, fetchDetails, fetchChapters)
         val info = if (fetchDetails && data != null) manga(data).apply { initialized = true } else manga
         val now = System.currentTimeMillis()
+        val view = paidView
+        val visible = if (view == PaidView.HIDE) entries.filter { it.paywall == null || it.external } else entries
         if (fetchDetails) {
             val original = if (loginError != null) "Откройте WebView, войдите на ReManga и нажмите ⋯ → Обновить."
                 else info.description
             val showBuy = prefs.getBoolean("buy_links", true)
             val buyExternal = prefs.getBoolean("buy_ex", true)
             val offers = if (showBuy) reader.offers(entries.filter { buyExternal || !it.external }) else emptyMap()
-            // Kuchie may keep the description in the library. Only embed an
-            // account balance on explicit opt-in and after a fresh profile check.
-            val balance = if (loginError == null && prefs.getBoolean("card_balance", false))
-                remanga.checkLogin(forCard = true) else null
+            // Never reuse a balance from a cached description or an earlier profile check.
+            val balance = if (prefs.getBoolean("card_balance", true)) remanga.titleBalance() else null
             info.description = cardDescription(original, dir, entries,
                 prefs.getBoolean("card_help", true), all, prefs.getBoolean("card_summary", true),
                 showBuy, useEx, exFailed, loginError != null, now,
-                guest = useEx && !account.hasSession, buyExternal = buyExternal, offers = offers, balance = balance)
+                guest = useEx && !account.hasSession, buyExternal = buyExternal, offers = offers, balance = balance,
+                allHidden = entries.isNotEmpty() && visible.isEmpty())
         }
-        val view = paidView
         val showExDate = prefs.getBoolean("ex_date", true)
         val showVolume = prefs.getBoolean("show_volume", true)
         val list = if (!fetchChapters) chapters else {
             if (entries.isEmpty()) loginError?.let { throw it }
-            entries.filter { view != PaidView.HIDE || it.paywall == null || it.external }.map { e ->
+            visible.map { e ->
                 SChapter.create().apply {
                     // Kuchie hashes the URL *without* the bridge memo for reading progress.
                     this.url = "${manga.url}/${e.id}"
@@ -272,7 +272,7 @@ class ExManga : HttpSource(), ConfigurableSource {
             }
             screen.addPreference(check)
             refreshRe()
-            toggle("card_balance", "Баланс в карточке", "Сумма сохраняется в описании до следующего обновления тайтла.", false)
+            toggle("card_balance", "Баланс в карточке", "Первая строка под WebView. Сумма видна до обновления тайтла.")
             refreshLogin = { refreshEx(); refreshRe() }
         }
         screen.addPreference(ListPreference(ctx).apply {

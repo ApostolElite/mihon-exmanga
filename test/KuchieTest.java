@@ -177,21 +177,25 @@ class KuchieTest {
             || pref(status, "re_check").at("/checkBoxPreference/value").asBoolean(true))
             throw new AssertionError("Incorrect WebView status");
         String details = LIST.replace("getChapterList", "getDetailsManga");
-        if (invoke(apk, details).toString().contains("1250") || checks != 1)
-            throw new AssertionError("Balance in description without opt-in");
+        var firstLine = invoke(apk, details).path("description").asText().lines().findFirst().orElseThrow();
+        if (!firstLine.contains("Баланс ReManga") || !firstLine.contains("1250,5 монеты") || checks != 2)
+            throw new AssertionError("Balance missing from first line by default");
+        toggle(apk, "card_balance", false);
+        if (invoke(apk, details).path("description").asText().contains("Баланс") || checks != 2)
+            throw new AssertionError("Disabled balance was fetched or displayed");
         toggle(apk, "card_balance", true);
-        if (!invoke(apk, details).path("description").asText().contains("1250,5 монеты") || checks != 2)
+        if (!invoke(apk, details).path("description").asText().contains("1250,5 монеты") || checks != 3)
             throw new AssertionError("Balance not refreshed");
         balance = "0";
         if (!invoke(apk, details).path("description").asText().contains("0 монет"))
             throw new AssertionError("Zero balance");
         balance = "null";
-        if (invoke(apk, details).path("description").asText().contains("Баланс")
+        var missing = invoke(apk, details).path("description").asText();
+        if (!missing.contains("Нет данных от ReManga") || missing.contains("0 монет")
             || !invoke(apk, SETTINGS).toString().contains("не сообщил баланс"))
             throw new AssertionError("Missing balance replaced by zero");
         balance = "579";
         if (!invoke(apk, CHECK).toString().contains("579 монет")) throw new AssertionError("Account refresh");
-        toggle(apk, "card_balance", false);
         var chapters = invoke(apk, LIST);
         if (chapters.size() != 3 || !"/manga/demo/789".equals(chapters.at("/0/url").asText())
             || !authenticated) throw new AssertionError("Independent logins and purchased chapter");
@@ -213,6 +217,8 @@ class KuchieTest {
         if (invoke(apk, LIST).size() != 2 || expiredRequests != 1) throw new AssertionError("Guest retry");
         if (!invoke(apk, "{\"method\":\"preferencesManga\"}").toString().contains("отклонила"))
             throw new AssertionError("Expired session status");
+        if (!invoke(apk, details).path("description").asText().contains("Повторите вход в WebView")
+            || expiredRequests != 1) throw new AssertionError("Expired balance was reused or retried");
         jar.clear();
         browserLogin(network, "auth:token", "demo+browser");
         if (invoke(apk, LIST).size() != 3) throw new AssertionError("New browser login");
@@ -235,7 +241,8 @@ class KuchieTest {
             || data.at("/2/name").asText().contains("платно")) throw new AssertionError(data);
         var desc = invoke(apk, details).path("description").asText();
         if (paidLoads != 1 || !desc.contains("2 из 4") || !desc.contains("40 · нужен вход")
-            || !desc.contains("20 монет") || desc.split("data:image/png;base64,").length != 6)
+            || !desc.contains("20 монет") || desc.split("data:image/png;base64,").length != 7
+            || !desc.lines().findFirst().orElseThrow().contains("Войдите через WebView") || checks != 0)
             throw new AssertionError("Summary or paired request failed");
         if (!desc.contains("Купить главу 41](https://remanga.org/manga/paid/457)")
             || !desc.contains("Купить главу 40](https://remanga.org/manga/paid/456)")
@@ -271,8 +278,10 @@ class KuchieTest {
         toggle(apk, "card_summary", false);
         toggle(apk, "buy_links", false);
         toggle(apk, "card_help", false);
+        toggle(apk, "card_balance", false);
         if (!invoke(apk, details).path("description").asText().equals("Описание"))
             throw new AssertionError("Disabled card links");
+        toggle(apk, "card_balance", true);
         toggle(apk, "card_summary", true);
         toggle(apk, "buy_links", true);
         toggle(apk, "card_help", true);
@@ -295,6 +304,10 @@ class KuchieTest {
             String top = rows.at("/0/name").asText();
             if (i == 4) {
                 if (rows.size() != 3 || !top.equals("Глава 40 [ExManga]")) throw new AssertionError(rows);
+                String hidden = details.replace("/manga/paid", "/manga/hidden");
+                if (!invoke(apk, hidden).path("description").asText().contains("Все главы скрыты фильтром")
+                    || invoke(apk, details).path("description").asText().contains("Все главы скрыты фильтром"))
+                    throw new AssertionError("Wrong empty list explanation");
             } else if (rows.size() != 4 || top.contains("до ") != (i == 0 || i == 1)
                     || top.contains("ост.") != (i == 0 || i == 2)
                     || !rows.at("/0/url").equals(data.at("/0/url"))) throw new AssertionError(rows);
@@ -305,6 +318,7 @@ class KuchieTest {
         if (url.host().equals("exmanga.org")) {
             return switch (url.encodedPath()) {
                 case "/api/manga/history" -> {
+                    if ("hidden".equals(url.queryParameter("dir"))) yield "{\"success\":true,\"data\":[]}";
                     if ("restricted".equals(url.queryParameter("dir"))) yield """
                         {"success":true,"data":[{"id":456,"chapter":"40","index":40,"tome":1}]}
                         """;
@@ -330,10 +344,16 @@ class KuchieTest {
             case "/api/v2/titles/paid/" -> """
                 {"dir":"paid","description":"Описание","branches":[{"id":99}]}
                 """;
+            case "/api/v2/titles/hidden/" -> """
+                {"dir":"hidden","branches":[{"id":101}]}
+                """;
             case "/api/v2/titles/demo/" -> """
                 {"dir":"demo","branches":[{"id":42}]}
                 """;
             case "/api/v2/titles/chapters/" -> {
+                if ("101".equals(url.queryParameter("branch_id"))) yield """
+                    {"results":[{"id":987,"chapter":"1","is_paid":true}]}
+                    """;
                 if ("99".equals(url.queryParameter("branch_id"))) {
                     paidLoads++;
                     yield """
@@ -491,6 +511,7 @@ class KuchieTest {
             {"method":"preferencesManga"}
             """);
         if (pref(preferences,"all").at("/switchPreferenceCompat/value").asBoolean(true)
+            || !pref(preferences,"card_balance").at("/switchPreferenceCompat/value").asBoolean()
             || !pref(preferences,"ex").at("/switchPreferenceCompat/value").asBoolean())
             throw new AssertionError(preferences);
         testPaid(apk, preferences);

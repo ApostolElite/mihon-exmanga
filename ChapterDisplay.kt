@@ -259,16 +259,26 @@ private fun StringBuilder.purchaseLinks(base: String, closed: List<Entry>, all: 
     if (shown < closed.size) append("[Все главы на ReManga]($base/main)\n\n")
 }
 
+internal data class TitleBalance(val amount: String? = null, val hint: String = "Нет данных")
+
 internal fun cardDescription(
     original: String?, dir: String, entries: List<Entry>, showHelp: Boolean, all: Boolean,
     showSummary: Boolean = true, showBuy: Boolean = true, useEx: Boolean = true,
     exFailed: Boolean = false, reFailed: Boolean = false, now: Long = System.currentTimeMillis(),
     guest: Boolean = false, buyExternal: Boolean = true,
-    offers: Map<VolumeKey, VolumeOffer> = emptyMap(), balance: String? = null,
+    offers: Map<VolumeKey, VolumeOffer> = emptyMap(), balance: TitleBalance? = null,
+    allHidden: Boolean = false,
 ): String? {
     val base = SITE + titlePath(dir).replace("(", "%28").replace(")", "%29")
     val text = StringBuilder()
     val closed = entries.filter { it.paywall != null }
+    // The collapsed iOS card fades the last visible description line.
+    // Put the balance first, independently of summary and purchase settings.
+    if (balance != null) {
+        val amount = balance.amount
+        text.line(ICON_COIN, if (amount != null) "**Баланс ReManga**   ${coins(amount)}"
+            else "**Баланс**   ${balance.hint}")
+    }
     if (showSummary && entries.isNotEmpty()) {
         val extras = entries.filter { it.external }
         val total = entries.count { !it.external || it.paywall != null }
@@ -276,6 +286,7 @@ internal fun cardDescription(
             val count = if (total == 0) "нет глав" else "открыто ${total - closed.size} из $total"
             text.line(ICON_REMANGA, "**ReManga**   $count")
         }
+        if (allHidden) text.append("Все главы скрыты фильтром. В настройках «Платные главы ReManga» выберите «Дата и остаток времени».\n\n")
         if (useEx) {
             val ex = when {
                 exFailed -> "нет ответа"
@@ -299,7 +310,6 @@ internal fun cardDescription(
             text.line(ICON_CALENDAR, "Гл. ${next.number} бесплатно с **$formatted**")
         }
     }
-    if (balance != null && !reFailed) text.line(ICON_COIN, "**Баланс**   ${coins(balance)}")
     if (showBuy) {
         val volumes = entries.filter { it.soldByVolume && (buyExternal || !it.external) }
         if (volumes.isNotEmpty()) text.volumeLinks(base, volumes, offers)
