@@ -74,6 +74,7 @@ class KuchieTest {
     private static boolean authenticated;
     private static int expiredRequests;
     private static int checks;
+    private static String balance = "\"1250.50\"";
     private static final String CHECK = """
         {"method":"setPreferenceManga","preferences":[
           {"key":"re_check","checkBoxPreference":{"value":true}},
@@ -171,9 +172,26 @@ class KuchieTest {
         browserLogin(network, "auth%3Atoken", "%22demo%2Bbrowser%22");
         var status = invoke(apk, CHECK);
         if (!status.toString().contains("Вход подтверждён") || checks != 1
+            || !status.toString().contains("Баланс ReManga · 1250,5 монеты")
             || status.toString().contains("demo+browser") || status.toString().contains("private-name")
             || pref(status, "re_check").at("/checkBoxPreference/value").asBoolean(true))
             throw new AssertionError("Incorrect WebView status");
+        String details = LIST.replace("getChapterList", "getDetailsManga");
+        if (invoke(apk, details).toString().contains("1250") || checks != 1)
+            throw new AssertionError("Balance in description without opt-in");
+        toggle(apk, "card_balance", true);
+        if (!invoke(apk, details).path("description").asText().contains("1250,5 монеты") || checks != 2)
+            throw new AssertionError("Balance not refreshed");
+        balance = "0";
+        if (!invoke(apk, details).path("description").asText().contains("0 монет"))
+            throw new AssertionError("Zero balance");
+        balance = "null";
+        if (invoke(apk, details).path("description").asText().contains("Баланс")
+            || !invoke(apk, SETTINGS).toString().contains("не сообщил баланс"))
+            throw new AssertionError("Missing balance replaced by zero");
+        balance = "579";
+        if (!invoke(apk, CHECK).toString().contains("579 монет")) throw new AssertionError("Account refresh");
+        toggle(apk, "card_balance", false);
         var chapters = invoke(apk, LIST);
         if (chapters.size() != 3 || !"/manga/demo/789".equals(chapters.at("/0/url").asText())
             || !authenticated) throw new AssertionError("Independent logins and purchased chapter");
@@ -188,6 +206,8 @@ class KuchieTest {
                 """.formatted(web));
             if (invoke(apk, LIST).size() != (web ? 3 : 2) || !authenticated)
                 throw new AssertionError("Guest mode changed the wrong source");
+            if (invoke(apk, SETTINGS).toString().contains("579 монет"))
+                throw new AssertionError("Balance persisted after changing session");
         }
         browserLogin(network, "auth%3Atoken", "expired");
         if (invoke(apk, LIST).size() != 2 || expiredRequests != 1) throw new AssertionError("Guest retry");
@@ -414,8 +434,8 @@ class KuchieTest {
                 if (!member) throw new AssertionError("Not signed in");
                 checks++;
                 body = """
-                    {"id":5,"username":"private-name"}
-                    """;
+                    {"id":5,"username":"private-name","balance":%s,"promo_points":99}
+                    """.formatted(balance);
             } else if (path.equals("/api/v2/titles/chapters/")) {
                 if ((member && !"1".equals(request.url().queryParameter("user_data")))
                     || (!member && request.url().queryParameter("user_data") != null))

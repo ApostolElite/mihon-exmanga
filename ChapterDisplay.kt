@@ -37,19 +37,20 @@ internal enum class PaidView(val label: String) {
     HIDE("Скрыть недоступные главы"),
 }
 
-internal data class Paywall(val until: Long?, val canBuy: Boolean, val price: String? = null) {
-    fun cost(): String? {
-        val n = price ?: return null
-        val i = n.toIntOrNull()
-        val word = when {
-            i == null -> "монеты"
-            i % 100 in 11..14 -> "монет"
-            i % 10 == 1 -> "монета"
-            i % 10 in 2..4 -> "монеты"
-            else -> "монет"
-        }
-        return n.replace('.', ',') + " " + word
+internal fun coins(amount: String): String {
+    val i = amount.toLongOrNull()
+    val word = when {
+        i == null -> "монеты"
+        i % 100 in 11L..14L -> "монет"
+        i % 10 == 1L -> "монета"
+        i % 10 in 2L..4L -> "монеты"
+        else -> "монет"
     }
+    return amount.replace('.', ',') + " " + word
+}
+
+internal data class Paywall(val until: Long?, val canBuy: Boolean, val price: String? = null) {
+    fun cost(): String? = price?.let(::coins)
 
     fun badge(view: PaidView, now: Long, external: Boolean = false): String {
         if (external && view == PaidView.MARK) return "ReManga · платно"
@@ -91,14 +92,27 @@ internal data class Paywall(val until: Long?, val canBuy: Boolean, val price: St
 internal data class Entry(
     val id: Long, val number: String, val name: String, val group: String, val date: Long,
     val volume: String = "", val paywall: Paywall? = null, val exId: Long? = null,
+    val branchId: Long = 0, val soldByVolume: Boolean = false,
 ) {
     val external get() = exId != null
-    fun label(view: PaidView, showExternalDate: Boolean, now: Long): String {
-        val heading = if (number.isBlank()) "Глава (ID $id)" else "Глава $number"
-        val badge = if (external && (!showExternalDate || view == PaidView.HIDE)) null else paywall?.badge(view, now, external)
+    val volumeKey get() = if (soldByVolume && branchId > 0 && volume.matches(volumeNumber))
+        VolumeKey(branchId, volume) else null
+    fun label(view: PaidView, showExternalDate: Boolean, now: Long, showVolume: Boolean = true): String {
+        val hasVolume = showVolume && volume.matches(volumeNumber)
+        val chapter = when {
+            number.isBlank() -> "Глава (ID $id)"
+            hasVolume && external -> "Гл. $number"
+            else -> "Глава $number"
+        }
+        val heading = if (hasVolume) "Том $volume · $chapter" else chapter
+        val badge = when {
+            paywall == null || external && (!showExternalDate || view == PaidView.HIDE) -> null
+            soldByVolume && paywall.until == null -> if (external) "ReManga · платный том" else "[платный том]"
+            else -> paywall.badge(view, now, external)
+        }
         return buildString {
             append(heading)
-            if (external) append(" [ExManga]")
+            if (external) append(if (heading.length > 15) "\n[ExManga]" else " [ExManga]")
             if (badge != null) {
                 append(if (external || heading.length + badge.substringBefore('\n').length > 26) "\n" else " ")
                 append(badge)
@@ -111,6 +125,7 @@ internal data class Entry(
     }
 }
 
+private val volumeNumber = Regex("[0-9]{1,6}")
 private val numericChapter = Regex("[0-9]+([.,][0-9]+)?")
 private val russian = Locale.forLanguageTag("ru")
 
@@ -143,6 +158,53 @@ private fun StringBuilder.line(image: String, content: String) {
     // All icons are local and use the same rendered size on both themes.
     append("![](data:image/png;base64,").append(image).append("#20x20)  ")
         .append(content).append("\n\n")
+}
+
+private data class VolumeLink(val key: VolumeKey, val price: String, val chapter: Entry)
+
+private fun StringBuilder.volumeLinks(base: String, entries: List<Entry>, offers: Map<VolumeKey, VolumeOffer>) {
+    val groups = entries.filter { it.volumeKey != null }.groupBy { it.volumeKey!! }
+    val volumes = groups.mapNotNull { (key, rows) ->
+        val offer = offers[key]
+        val closed = rows.filter { it.paywall != null }
+        if (closed.isEmpty() && offer?.bought != true) return@mapNotNull null
+        val first = closed.ifEmpty { rows }.minByOrNull { it.number.replace(',', '.').toDoubleOrNull() ?: Double.MAX_VALUE }!!
+        val price = when {
+            offer?.bought == true -> "Куплено"
+            offer?.price != null -> coins(offer.price) + " за том"
+            else -> "Цена на сайте"
+        }
+        VolumeLink(key, price, first)
+    }
+    if (volumes.isEmpty() && entries.none { it.paywall != null }) return
+    line(ICON_COIN, "**[Тома на ReManga]($base/chapters)**")
+    val branches = volumes.groupBy { it.key.branch }
+    var left = 24
+    for ((id, branch) in branches) {
+        if (branches.size > 1) {
+            val team = branch.first().chapter.group.filter { it.isLetterOrDigit() || it in " .,-" }.take(40)
+            append(team.ifBlank { "Ветка $id" }).append("\n\n")
+        }
+        for ((price, items) in branch.sortedBy { it.key.number.toInt() }.groupBy { it.price }) {
+            if (left <= 0 || length > 10_700) {
+                append("[Все тома]($base/chapters)\n\n")
+                return
+            }
+            append("**$price**\n\n")
+            val columns = if (items.any { it.key.number.length > 2 }) 3 else 4
+            for (row in items.chunked(columns)) {
+                val links = row.joinToString(" · ") { (key, _, chapter) ->
+                    "**[Том ${key.number}]($base/${chapter.id})**"
+                }
+                if (left < row.size || length + links.length > 11_000) {
+                    append("[Все тома]($base/chapters)\n\n")
+                    return
+                }
+                append(links).append("\n\n")
+                left -= row.size
+            }
+        }
+    }
 }
 
 private fun StringBuilder.purchaseLinks(base: String, closed: List<Entry>, all: Boolean) {
@@ -202,6 +264,7 @@ internal fun cardDescription(
     showSummary: Boolean = true, showBuy: Boolean = true, useEx: Boolean = true,
     exFailed: Boolean = false, reFailed: Boolean = false, now: Long = System.currentTimeMillis(),
     guest: Boolean = false, buyExternal: Boolean = true,
+    offers: Map<VolumeKey, VolumeOffer> = emptyMap(), balance: String? = null,
 ): String? {
     val base = SITE + titlePath(dir).replace("(", "%28").replace(")", "%29")
     val text = StringBuilder()
@@ -236,8 +299,11 @@ internal fun cardDescription(
             text.line(ICON_CALENDAR, "Гл. ${next.number} бесплатно с **$formatted**")
         }
     }
+    if (balance != null && !reFailed) text.line(ICON_COIN, "**Баланс**   ${coins(balance)}")
     if (showBuy) {
-        val eligible = closed.filter { buyExternal || !it.external }
+        val volumes = entries.filter { it.soldByVolume && (buyExternal || !it.external) }
+        if (volumes.isNotEmpty()) text.volumeLinks(base, volumes, offers)
+        val eligible = closed.filter { !it.soldByVolume && (buyExternal || !it.external) }
         if (eligible.isNotEmpty()) text.purchaseLinks(base, eligible, all)
     }
     if (showHelp) text.line(ICON_SETTINGS, "**ExManga** → **⋯** → **Настройки**")

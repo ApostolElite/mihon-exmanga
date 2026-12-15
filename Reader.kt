@@ -23,15 +23,51 @@ internal fun cover(raw: String): String? = when {
     else -> "$SITE/media/$raw"
 }
 
-private val pricePattern = Regex("[0-9]{1,8}([.][0-9]{1,2})?")
+private val pricePattern = Regex("[0-9]{1,12}([.][0-9]{1,2})?")
+internal fun String.coinAmount(allowZero: Boolean = false): String? =
+    takeIf { it.matches(pricePattern) }?.toBigDecimalOrNull()
+        ?.takeIf { allowZero || it.signum() > 0 }?.stripTrailingZeros()?.toPlainString()
+
 private fun JSONObject.paywall(): Paywall? {
     if (!optBoolean("is_paid") || optBoolean("is_bought")) return null
-    val price = text("price").takeIf { it.matches(pricePattern) }
-        ?.toBigDecimalOrNull()?.takeIf { it.signum() > 0 }?.stripTrailingZeros()?.toPlainString()
+    val price = if (optInt("purchase_type") == 3) null else text("price").coinAmount()
     return Paywall(timestamp(text("pub_date")), price != null || optInt("purchase_type") == 1, price)
 }
 
+internal const val VOLUMES = "https://api.remanga.org/api/titles/volumes"
+internal data class VolumeOffer(val price: String?, val bought: Boolean)
+internal data class VolumeKey(val branch: Long, val number: String)
+private val volumeName = Regex("""Том\s+(\d+)""", RegexOption.IGNORE_CASE)
+
 internal class Reader(val re: (String) -> JSONObject, val ex: (String) -> Any) {
+    // The volume API returns bundle names rather than chapter IDs. Never join
+    // by array position or mix publishers with the same volume number.
+    fun offers(entries: List<Entry>): Map<VolumeKey, VolumeOffer> {
+        val result = mutableMapOf<VolumeKey, VolumeOffer>()
+        val needed = entries.mapNotNull { it.volumeKey }.toSet()
+        for (branch in needed.map { it.branch }.distinct()) {
+            val rows = try {
+                re("$VOLUMES/$branch/").optJSONArray("content").objects()
+            } catch (_: IOException) {
+                continue
+            } catch (_: JSONException) {
+                continue
+            }
+            val seen = hashSetOf<VolumeKey>()
+            for (row in rows) {
+                val number = volumeName.matchEntire(row.text("name"))?.groupValues?.get(1) ?: continue
+                val key = VolumeKey(branch, number)
+                if (key !in needed) continue
+                if (!seen.add(key)) {
+                    result.remove(key)
+                    continue
+                }
+                result[key] = VolumeOffer(row.text("price").coinAmount(), row.optBoolean("is_bought"))
+            }
+        }
+        return result
+    }
+
     fun entries(title: JSONObject, all: Boolean, useEx: Boolean, onExError: () -> Unit = {}): List<Entry> {
         val branches = title.optJSONArray("branches").objects()
         val primary = branches.find { it.optBoolean("subscribed") } ?: branches.firstOrNull()
@@ -52,7 +88,8 @@ internal class Reader(val re: (String) -> JSONObject, val ex: (String) -> Any) {
                     val id = row.getLong("id")
                     val num = row.text("chapter").ifBlank { row.text("index") }
                     result[id] = Entry(id, num, row.text("name"), team.ifBlank { "Ветка $branchId" },
-                        timestamp(row.text("upload_date")) ?: 0L, row.text("tome"), row.paywall())
+                        timestamp(row.text("upload_date")) ?: 0L, row.text("tome"), row.paywall(),
+                        branchId = branchId, soldByVolume = row.optInt("purchase_type") == 3)
                 }
                 if (rows.isEmpty() || data.isNull("next")) break
                 val next = data.text("next")
@@ -132,6 +169,12 @@ internal class Reader(val re: (String) -> JSONObject, val ex: (String) -> Any) {
         val locked = data?.paywall()
         val pages = if (data == null || locked != null) {
             if (exId == null || !useEx) {
+                if (data?.optInt("purchase_type") == 3) {
+                    val volume = data.text("tome").toIntOrNull()?.let { "Том $it" } ?: "Том"
+                    val where = if (buyLinks) "Откройте нужный том в описании тайтла или через WebView."
+                        else "Проверьте доступ через WebView."
+                    throw IOException("ReManga продаёт главы по томам. $volume. $where После покупки нажмите ⋯ → Обновить.")
+                }
                 val badge = locked?.badge(PaidView.DATE, System.currentTimeMillis()) ?: "[платно]"
                 val where = if (buyLinks && locked?.canBuy == true) "В описании нажмите номер главы в разделе «Купить»"
                     else "Откройте WebView в карточке и проверьте доступ на сайте"

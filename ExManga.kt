@@ -181,13 +181,21 @@ class ExManga : HttpSource(), ConfigurableSource {
         if (fetchDetails) {
             val original = if (loginError != null) "Откройте WebView, войдите на ReManga и нажмите ⋯ → Обновить."
                 else info.description
+            val showBuy = prefs.getBoolean("buy_links", true)
+            val buyExternal = prefs.getBoolean("buy_ex", true)
+            val offers = if (showBuy) reader.offers(entries.filter { buyExternal || !it.external }) else emptyMap()
+            // Kuchie may keep the description in the library. Only embed an
+            // account balance on explicit opt-in and after a fresh profile check.
+            val balance = if (loginError == null && prefs.getBoolean("card_balance", false))
+                remanga.checkLogin(forCard = true) else null
             info.description = cardDescription(original, dir, entries,
                 prefs.getBoolean("card_help", true), all, prefs.getBoolean("card_summary", true),
-                prefs.getBoolean("buy_links", true), useEx, exFailed, loginError != null, now,
-                guest = useEx && !account.hasSession, buyExternal = prefs.getBoolean("buy_ex", true))
+                showBuy, useEx, exFailed, loginError != null, now,
+                guest = useEx && !account.hasSession, buyExternal = buyExternal, offers = offers, balance = balance)
         }
         val view = paidView
         val showExDate = prefs.getBoolean("ex_date", true)
+        val showVolume = prefs.getBoolean("show_volume", true)
         val list = if (!fetchChapters) chapters else {
             if (entries.isEmpty()) loginError?.let { throw it }
             entries.filter { view != PaidView.HIDE || it.paywall == null || it.external }.map { e ->
@@ -198,7 +206,7 @@ class ExManga : HttpSource(), ConfigurableSource {
                         put("exId", e.exId)
                         put("onlyEx", e.paywall == null)
                     }
-                    name = e.label(view, showExDate, now)
+                    name = e.label(view, showExDate, now, showVolume)
                     chapter_number = e.number.replace(',', '.').toFloatOrNull() ?: -1f
                     scanlator = e.group
                     date_upload = e.date
@@ -251,7 +259,8 @@ class ExManga : HttpSource(), ConfigurableSource {
             val check = CheckBoxPreference(ctx)
             fun refreshRe() {
                 val message = remanga.status()
-                check.title = if (message.startsWith("Вход подтверждён")) "Вы вошли в ReManga" else "Проверить вход ReManga"
+                check.title = remanga.balance()?.let { "Баланс ReManga · ${coins(it)}" }
+                    ?: "Проверить вход и баланс ReManga"
                 check.summary = message
             }
             check.key = RE_CHECK
@@ -263,6 +272,7 @@ class ExManga : HttpSource(), ConfigurableSource {
             }
             screen.addPreference(check)
             refreshRe()
+            toggle("card_balance", "Баланс в карточке", "Сумма сохраняется в описании до следующего обновления тайтла.", false)
             refreshLogin = { refreshEx(); refreshRe() }
         }
         screen.addPreference(ListPreference(ctx).apply {
@@ -277,8 +287,9 @@ class ExManga : HttpSource(), ConfigurableSource {
                 true
             }
         })
+        toggle("show_volume", "Номера томов в списке", "Том 12 · Глава 36. После изменения обновите тайтл.")
         toggle("card_summary", "Сводка в карточке", "Главы обоих источников и дата открытия на ReManga.")
-        toggle("buy_links", "«Купить» в описании", "Нажмите номер главы для перехода на ReManga.")
+        toggle("buy_links", "«Купить» в описании", "Нажмите главу или том для перехода на ReManga.")
         toggle("buy_ex", "Ссылки для глав [ExManga]", "Показывать покупку на ReManga и для этих глав.")
         toggle("ex_date", "Сроки у глав [ExManga]", "Показывать дату ReManga в списке глав.")
         toggle("check_purchase", "Сначала проверить ReManga", "Читать открытые и купленные главы с ReManga.")

@@ -78,7 +78,7 @@ fun main(args: Array<String>) {
     val rows = same.entries(title, false, true)
     check(rows.size == 2 && rows.first().exId == 85L && rows.last().exId == null)
     check(rows.first().label(PaidView.BOTH, true, now).contains("ReManga с 16.12 · 1 д 2 ч"))
-    check(rows.first().label(PaidView.BOTH, false, now) == "Глава 41 [ExManga]")
+    check(rows.first().label(PaidView.BOTH, false, now) == "Том 1 · Гл. 41 [ExManga]")
     val card = cardDescription("Сюжет", "a(b)", rows, true, false, now = now)!!
     check(card.contains("Купить главу 41](https://remanga.org/manga/a%28b%29/41)") && !card.contains("a%28b%29/85"))
     check(!card.contains("Купить главу 40") && card.endsWith("Сюжет"))
@@ -95,11 +95,46 @@ fun main(args: Array<String>) {
     check(summary.contains("Гл. 41 бесплатно с **16 декабря**") && summary.contains("без дополнений"))
     check(public.first().label(PaidView.BOTH, true, now).endsWith(" · 20 монет"))
     val future = public.first().copy(paywall = Paywall(timestamp("2027-01-26"), true, "22"))
-    check(future.label(PaidView.BOTH, true, now).startsWith("Глава 41\n[платно до 26.01.2027]\n"))
+    check(future.label(PaidView.BOTH, true, now).startsWith("Том 1 · Глава 41\n[платно до 26.01.2027]\n"))
+    check(future.label(PaidView.BOTH, true, now, false).startsWith("Глава 41\n[платно до 26.01.2027]\n"))
     check(future.paywall?.cost() == "22 монеты")
     check(Paywall(null, true, "11").cost() == "11 монет")
     check(Paywall(null, true, "21").cost() == "21 монета")
     check(Paywall(null, true, "1.5").cost() == "1,5 монеты")
+    check("0.00".coinAmount(true) == "0" && "0".coinAmount() == null)
+    check("2.50".coinAmount(true)?.let(::coins) == "2,5 монеты")
+    check(listOf("NaN", "-1", "", "2x", "1.001").all { it.coinAmount(true) == null })
+    val volumes = Reader({ url ->
+        when {
+            "branch_id=3" in url -> JSONObject("""{"results":[
+                {"id":15,"tome":3,"chapter":"6","purchase_type":3,"is_paid":true,"is_bought":true},
+                {"id":14,"tome":2,"chapter":"4","purchase_type":3,"is_paid":true},
+                {"id":13,"tome":2,"chapter":"3.2","purchase_type":3,"is_paid":true},
+                {"id":12,"tome":1,"chapter":"3.1","purchase_type":3,"is_paid":true},
+                {"id":11,"tome":1,"chapter":"0","purchase_type":3,"is_paid":true}
+            ]}""")
+            url == "$VOLUMES/3/" -> JSONObject("""{"content":[
+                {"name":"Том 2","price":"549.00"},{"name":"Том 1","price":"579.00"},
+                {"name":"Том 3","price":555,"is_bought":true},{"name":"Набор","price":123}
+            ]}""")
+            else -> error(url)
+        }
+    }) { JSONArray("""[{"id":13,"tome":2,"chapter":"3.2"}]""") }
+    val books = volumes.entries(title, false, true)
+    val offers = volumes.offers(books)
+    check(offers.size == 3 && books.size == 5 && books[2].external)
+    check(books[2].label(PaidView.BOTH, true, now).startsWith("Том 2 · Гл. 3.2 [ExManga]"))
+    check(books[3].label(PaidView.BOTH, true, now).startsWith("Том 1 · Глава 3.1"))
+    check(books[0].paywall == null && "платный том" in books[1].label(PaidView.BOTH, true, now))
+    val sale = cardDescription(null, "a", books, false, false, offers = offers, balance = "0")!!
+    check("579 монет за том" in sale && "549 монет за том" in sale && "555 монет" !in sale)
+    check("[Том 1]($SITE/manga/a/11)" in sale && "[Том 2]($SITE/manga/a/13)" in sale)
+    check("Куплено" in sale && "Купить главу" !in sale && "0 монет" in sale)
+    check("Тома на ReManga" !in cardDescription(null, "a", books, false, false, showBuy = false)!!)
+    val noPrices = Reader({ throw java.io.IOException() }) { error("no history") }.offers(books)
+    check(noPrices.isEmpty())
+    val fallback = cardDescription(null, "a", books, false, false, offers = noPrices)!!
+    check("Цена на сайте" in fallback && "/a/chapters)" in fallback && "0 монет" !in fallback)
     val failed = cardDescription(null, "a", public, false, false, exFailed = true, now = now)!!
     check("нет ответа" in failed && "без дополнений" !in failed)
     check("ExManga" !in cardDescription(null, "a", public, false, false, useEx = false, now = now)!!)

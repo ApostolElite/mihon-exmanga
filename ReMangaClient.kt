@@ -33,9 +33,10 @@ internal class ReMangaClient(
     private val api = client.newBuilder().cookieJar(CookieJar.NO_COOKIES)
         .followRedirects(false).cache(null).build()
     private val checkClient = api.newBuilder().callTimeout(10, TimeUnit.SECONDS).build()
+    private val optionalClient = api.newBuilder().callTimeout(4, TimeUnit.SECONDS).build()
 
     private enum class State { CONFIRMED, REJECTED, UNAVAILABLE }
-    private class Check(val fingerprint: ByteArray, val state: State)
+    private class Check(val fingerprint: ByteArray, val state: State, val balance: String? = null)
     @Volatile private var last: Check? = null
 
     private fun browserToken(): String? {
@@ -57,10 +58,11 @@ internal class ReMangaClient(
 
     private fun fingerprint(token: String) = MessageDigest.getInstance("SHA-256").digest(token.toByteArray())
 
-    private fun state(token: String): State? {
+    private fun currentCheck(token: String): Check? {
         val check = last ?: return null
-        return check.state.takeIf { check.fingerprint.contentEquals(fingerprint(token)) }
+        return check.takeIf { check.fingerprint.contentEquals(fingerprint(token)) }
     }
+    private fun state(token: String) = currentCheck(token)?.state
 
     // A snapshot must never cross WebView login, rejection or logout.
     fun cacheIdentity() = browserToken()?.takeUnless { state(it) == State.REJECTED }
@@ -71,49 +73,61 @@ internal class ReMangaClient(
     fun status(): String {
         if (!useBrowser()) return GUEST
         val token = browserToken() ?: return SIGN_IN
-        return when (state(token)) {
-            State.CONFIRMED -> "Вход подтверждён. Обновите список глав в карточке."
+        val check = currentCheck(token)
+        return when (check?.state) {
+            State.CONFIRMED -> if (check.balance == null) "Вход подтверждён. Сайт не сообщил баланс."
+                else "Вход подтверждён. Нажмите, чтобы обновить баланс."
             State.REJECTED -> REJECTED
             State.UNAVAILABLE -> "Не удалось проверить вход. Повторите проверку позже."
             null -> "Сеанс браузера найден. Нажмите для проверки на ReManga."
         }
     }
 
-    fun checkLogin() {
-        val token = browserToken() ?: return resetCheck()
+    fun balance(): String? = browserToken()?.let(::currentCheck)?.balance
+
+    fun checkLogin(forCard: Boolean = false): String? {
+        val token = browserToken() ?: run { resetCheck(); return null }
+        if (forCard && state(token) == State.REJECTED) return null
+        val identity = fingerprint(token)
         val outcome = try {
-            val response = request("$API/users/current/".toHttpUrl(), token, checkClient)
+            val response = request("$API/users/current/".toHttpUrl(), token, if (forCard) optionalClient else checkClient)
             val user = response.optJSONObject("content") ?: response.optJSONObject("user") ?: response
             if (user.optLong("id", 0) > 0 || user.text("username").isNotBlank()) {
-                State.CONFIRMED
-            } else State.UNAVAILABLE
+                // ReManga uses balance for chapter purchases. Other counters
+                // (promo points, lightning) are separate currencies.
+                Check(identity, State.CONFIRMED, user.text("balance").coinAmount(allowZero = true))
+            } else Check(identity, State.UNAVAILABLE)
         } catch (_: LoginRequired) {
-            State.REJECTED
+            Check(identity, State.REJECTED)
         } catch (_: IOException) {
-            State.UNAVAILABLE
+            Check(identity, State.UNAVAILABLE)
         } catch (_: JSONException) {
-            State.UNAVAILABLE
+            Check(identity, State.UNAVAILABLE)
         }
-        if (token == browserToken()) last = Check(fingerprint(token), outcome)
+        if (token != browserToken()) return null
+        last = outcome
+        return outcome.balance
     }
 
     fun get(url: String): JSONObject {
         val target = url.toHttpUrl()
         val token = browserToken()?.takeUnless { state(it) == State.REJECTED }
+        val transport = if (url.startsWith("$VOLUMES/")) optionalClient else api
         return try {
-            request(target, token, api)
+            request(target, token, transport)
         } catch (e: LoginRequired) {
             if (token == null) throw e
             // A stale login should not break the public catalog. Retry once as
             // guest, rebuilding the URL without user_data. Never retry a write.
             if (token == browserToken()) last = Check(fingerprint(token), State.REJECTED)
-            request(target, null, api)
+            request(target, null, transport)
         }
     }
 
     private fun request(url: HttpUrl, token: String?, transport: OkHttpClient): JSONObject {
         require(url.isHttps && url.host == "api.remanga.org" && url.port == 443 &&
-            url.username.isEmpty() && url.password.isEmpty() && url.encodedPath.startsWith("/api/v2/"))
+            url.username.isEmpty() && url.password.isEmpty() &&
+            (url.encodedPath.startsWith("/api/v2/") || url.encodedPath.matches(Regex("/api/titles/volumes/[0-9]+/"))))
         val target = if (token != null && url.encodedPath == "/api/v2/titles/chapters/") {
             url.newBuilder().setQueryParameter("user_data", "1").build()
         } else url
