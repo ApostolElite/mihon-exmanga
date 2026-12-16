@@ -93,8 +93,8 @@ internal class ReMangaActions(private val client: ReMangaClient, private val inv
             }
             target.title = "ReManga · " + (selected?.title ?: hint)
             choices(target, "Отменить выбор", recent.values.reversed().map { it.id.toString() to it.title })
-            shelf.title = "Закладки ReManga · выбрать полку"
-            choices(shelf, "Выберите полку", shelves.map { it.id.toString() to it.name })
+            shelf.title = "Закладки ReManga · выбрать раздел"
+            choices(shelf, "Выберите раздел", shelves.map { it.id.toString() to it.name })
             chapters.title = "Отметить главы прочитанными на ReManga"
             chapters.dialogTitle = "Номера глав · " + (selected?.title ?: "Сначала выберите тайтл")
             chapters.dialogMessage = "Например 1-5, 7, 8.5. Диапазон включает только целые номера. Затем подтвердите отправку."

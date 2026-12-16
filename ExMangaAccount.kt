@@ -228,7 +228,6 @@ internal class ExMangaAccount(
         }
         if (restored != null) checkProfile(restored)
         val current = session
-        if (current == null && url.startsWith("$EX/bookmark?")) throw IOException(SIGN_IN_EX)
         return try {
             request(url, current)
         } catch (_: Unauthorized) {

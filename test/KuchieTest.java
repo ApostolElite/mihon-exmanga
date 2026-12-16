@@ -164,7 +164,7 @@ class KuchieTest {
         System.out.println("Kuchie restart test passed " + phase);
     }
 
-    private static int writes;
+    private static int writes, forms, sections, previews;
 
     private static JsonNode choose(String apk, JsonNode settings, String key, int index) throws Exception {
         JsonNode values = pref(settings, key).at("/listPreference/entryValues");
@@ -180,11 +180,42 @@ class KuchieTest {
         var filters = invoke(apk, """
             {"method":"filtersManga"}
             """);
-        if (!filters.toString().contains("Манхва") || !filters.toString().contains("Категории"))
-            throw new AssertionError("Missing groups");
+        var raw = filters.toString();
+        if (!raw.contains("Манхва") || !raw.contains("Категории") || raw.contains("по названию")
+            || raw.contains("закладки ExManga") || !filters.at("/0/values/2").asText().equals("Читаю")
+            || !filters.at("/0/values/3").asText().equals("В планах"))
+            throw new AssertionError("Wrong bookmark options " + filters.path(0));
+        for (var field : filters) {
+            if ("Категория 1".equals(field.path("name").asText()) &&
+                (!field.path("state").isInt() || !field.at("/values/1").asText().equals("Алхимия")))
+                throw new AssertionError("Expected fixed menu");
+        }
+        var first = invoke(apk, """
+            {"method":"getPopularManga","page":1}
+            """);
+        if (first.path("mangas").size() != 3 || !first.at("/mangas/0/title").asText().equals("[Читаю] Demo")
+            || !first.at("/mangas/1/title").asText().equals("[В планах] Other")
+            || !first.at("/mangas/2/title").asText().equals("Other 2"))
+            throw new AssertionError("Unexpected preview " + first);
+        var later = invoke(apk, """
+            {"method":"getPopularManga","page":2}
+            """);
+        if (later.path("mangas").size() != 1 || later.toString().contains("/manga/other"))
+            throw new AssertionError("Repeated preview");
+        toggle(apk, "re_preview", false);
+        if (invoke(apk, """
+            {"method":"getPopularManga","page":1}
+            """).toString().contains("[Читаю]")) throw new AssertionError("Hidden preview");
+        toggle(apk, "re_preview", true);
+        if (!invoke(apk, """
+            {"method":"filtersManga"}
+            """).equals(filters)) throw new AssertionError("Reopened filters changed");
         var result = invoke(apk, """
             {"method":"getSearchManga","page":2,"search":"Поиск","filterList":[
-              {"name":"Полка ReManga по названию","type":"Text","stateString":"читаю"},
+              {"name":"Закладки ReManga","type":"Select","stateInt":2},
+              {"name":"Категория 1","type":"Select","stateInt":1},
+              {"name":"Категория 2","type":"Select","stateInt":1},
+              {"name":"Исключить категорию 1","type":"Select","stateInt":2},
               {"name":"Рейтинг от","type":"Text","stateString":"8,5"},
               {"name":"Сортировка","type":"Select","stateInt":3},
               {"name":"Тип","type":"Group","stateList":[{"name":"Манхва","stateInt":1},{"name":"Манга","stateInt":2}]},
@@ -192,6 +223,7 @@ class KuchieTest {
             ]}
             """);
         if (!result.toString().contains("/manga/demo")) throw new AssertionError(result);
+        if (forms != 1 || sections != 1 || previews != 1) throw new AssertionError("Repeated catalog requests");
         var selected = choose(apk, invoke(apk, SETTINGS), "re_title", 1);
         var pending = choose(apk, selected, "re_shelf", 1);
         if (writes != 0 || !pending.toString().contains("Подтвердить")) throw new AssertionError("Preview");
@@ -209,6 +241,11 @@ class KuchieTest {
         var stale = choose(apk, invoke(apk, SETTINGS), "re_shelf", 2);
         toggle(apk, "re_web", false);
         choose(apk, stale, "re_send", 1);
+        var guest = invoke(apk, """
+            {"method":"filtersManga"}
+            """);
+        if (guest.toString().contains("В планах") || guest.toString().contains("Читаю"))
+            throw new AssertionError("Private sections visible after logout");
         toggle(apk, "re_web", true);
         if (writes != 2) throw new AssertionError("Write after logout");
     }
@@ -540,23 +577,53 @@ class KuchieTest {
             String body;
             if (restricted) {
                 body = "{}";
+            } else if (path.equals("/api/forms/titles/")) {
+                forms++;
+                if (auth != null || request.header("Cookie") != null || request.url().queryParameterValues("get").size() != 6)
+                    throw new AssertionError("Unexpected public form request");
+                body = """
+                    {"content":{"types":[{"id":2,"name":"Манхва"},{"id":1,"name":"Манга"}],
+                    "categories":[{"id":47,"name":"Алхимия"},{"id":121,"name":"Амнезия"}],
+                    "genres":[{"id":2,"name":"Экшен"},{"id":38,"name":"Фэнтези"}],
+                    "status":[{"id":2,"name":"Продолжается"}],"translate_status":[{"id":1,"name":"Закончен"}],
+                    "age_limit":[{"id":0,"name":"Для всех"}]}}
+                    """;
             } else if (path.equals("/api/v2/users/5/user_bookmarks/")) {
+                sections++;
                 if (!member) throw new AssertionError("Guest shelves");
                 body = """
                     {"results":[{"id":15,"name":"Читаю"},{"id":16,"name":"В планах"}]}
                     """;
             } else if (path.equals("/api/v2/search/catalog/")) {
                 var u = request.url();
-                if (!member || !"15".equals(u.queryParameter("bookmarks"))
-                    || !"2".equals(u.queryParameter("types")) || !"1".equals(u.queryParameter("exclude_types"))
-                    || !u.queryParameterValues("genres").containsAll(java.util.List.of("2","38"))
-                    || !"genres".equals(u.queryParameter("unstrict_search_fields"))
-                    || !"8.5".equals(u.queryParameter("rating_gte")) || !"2".equals(u.queryParameter("page"))
-                    || !"-rating".equals(u.queryParameter("ordering")) || !"Поиск".equals(u.queryParameter("search")))
-                    throw new AssertionError(u);
-                body = """
-                    {"results":[{"dir":"demo","main_name":"Demo"}],"next":null}
-                    """;
+                if (u.queryParameter("bookmarks") == null) {
+                    body = "1".equals(u.queryParameter("page")) ? """
+                        {"results":[{"dir":"demo","main_name":"Demo"},{"dir":"plain","main_name":"Other 2"}],"next":2}
+                        """ : """
+                        {"results":[{"dir":"other","main_name":"Other"},{"dir":"third","main_name":"Third"}],"next":null}
+                        """;
+                } else if ("12".equals(u.queryParameter("count"))) {
+                    if (!member || !u.queryParameterValues("bookmarks").equals(java.util.List.of("15","16")))
+                        throw new AssertionError("Wrong bookmark sections");
+                    previews++;
+                    body = """
+                        {"results":[{"dir":"other","main_name":"Other","bookmark_type":16},
+                            {"dir":"demo","main_name":"Demo","bookmark_type":15}],"next":null}
+                        """;
+                } else {
+                    if (!member || !u.queryParameterValues("bookmarks").equals(java.util.List.of("15"))
+                        || !u.queryParameterValues("categories").equals(java.util.List.of("47"))
+                        || !"121".equals(u.queryParameter("exclude_categories"))
+                        || !"2".equals(u.queryParameter("types")) || !"1".equals(u.queryParameter("exclude_types"))
+                        || !u.queryParameterValues("genres").containsAll(java.util.List.of("2","38"))
+                        || !"genres".equals(u.queryParameter("unstrict_search_fields"))
+                        || !"8.5".equals(u.queryParameter("rating_gte")) || !"2".equals(u.queryParameter("page"))
+                        || !"-rating".equals(u.queryParameter("ordering")) || !"Поиск".equals(u.queryParameter("search")))
+                        throw new AssertionError(u);
+                    body = """
+                        {"results":[{"dir":"demo","main_name":"Demo"}],"next":null}
+                        """;
+                }
             } else if (path.equals("/api/v2/users/current/")) {
                 if (!member) throw new AssertionError("Not signed in");
                 checks++;

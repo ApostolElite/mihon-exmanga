@@ -3,7 +3,33 @@ package eu.kanade.tachiyomi.extension.ru.exmanga
 import org.json.*
 import java.io.File
 
+private fun testCatalogCache() {
+    var saved: String? = null
+    var requests = 0
+    var broken = false
+    val time = 1700000000000L
+    fun cache() = CatalogOptions({ saved }, { saved = it }) {
+        requests++
+        if (broken) return@CatalogOptions JSONObject("""{"content":{"categories":[]}}""")
+        val response = JSONObject()
+        for (key in listOf("types","categories","genres","status","translate_status","age_limit"))
+            response.put(key, JSONArray().put(JSONObject().put("name","Test $requests").put("id",42)))
+        JSONObject().put("content",response)
+    }
+    val original = cache().current(time)
+    check(original["categories"]?.get("Test 1") == 42)
+    val restored = cache()
+    check(restored.current(time + WEEK_MS - 1) == original && requests == 1)
+    check(restored.current(time + WEEK_MS)["categories"]?.get("Test 2") == 42 && requests == 2)
+    broken = true
+    val stale = restored.current(time + 2 * WEEK_MS)
+    check(stale["categories"]?.get("Test 2") == 42 && requests == 3)
+    check(restored.current(time + 2 * WEEK_MS + 100) == stale && requests == 3)
+    check(CatalogOptions({ "bad" }, {}, { throw java.io.IOException() }).current(time)["categories"]?.size == 87)
+}
+
 fun main(args: Array<String>) {
+    testCatalogCache()
     check(titlePath("<13.10.2026>naruto_") == "/manga/%3C13.10.2026%3Enaruto_")
     check(cover("/media/a.jpg") == "$SITE/media/a.jpg")
     val title = JSONObject("""{"dir":"a","branches":[{"id":2},{"id":3,"subscribed":true}]}""")

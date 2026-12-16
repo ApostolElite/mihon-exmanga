@@ -70,7 +70,14 @@ internal class ReMangaClient(
     fun cacheIdentity() = browserToken()?.takeUnless { state(it) == State.REJECTED }
         ?.let { fingerprint(it).toList() }
 
-    fun resetCheck() { last = null }
+    fun resetCheck() { last = null; resetShelves() }
+
+    fun publicOptions(): JSONObject {
+        val url = "https://api.remanga.org/api/forms/titles/".toHttpUrl().newBuilder()
+        for (field in listOf("status", "categories", "genres", "types", "age_limit", "translate_status"))
+            url.addQueryParameter("get", field)
+        return request(url.build(), null, optionalClient)
+    }
 
     fun status(): String {
         if (!useBrowser()) return GUEST
@@ -154,19 +161,43 @@ internal class ReMangaClient(
     fun personalCatalog(url: HttpUrl, identity: List<Byte>?) =
         request(url, signedIn(identity), api)
 
-    fun shelves(identity: List<Byte>? = cacheIdentity()): List<Shelf> {
+    // Private names are kept in memory only and never shared by two logins.
+    private data class Sections(val owner: List<Byte>, val time: Long, val rows: List<Shelf>)
+    @Volatile private var sections: Sections? = null
+    @Synchronized fun resetShelves() { sections = null }
+
+    fun cachedShelf(id: Long): String? = sections?.takeIf { it.owner == cacheIdentity() }
+        ?.rows?.firstOrNull { it.id == id }?.name
+
+    fun optionalShelves(identity: List<Byte>?): List<Shelf> {
+        if (identity == null) return emptyList()
+        return try {
+            shelves(identity)
+        } catch (_: IOException) {
+            emptyList()
+        } catch (_: JSONException) {
+            emptyList()
+        }
+    }
+
+    @Synchronized fun shelves(identity: List<Byte>? = cacheIdentity()): List<Shelf> {
         val token = signedIn(identity)
-        val data = request("$API/users/current/".toHttpUrl(), token, checkClient)
+        val now = System.currentTimeMillis()
+        sections?.takeIf { it.owner == identity && now - it.time in 0 until WEEK_MS }?.let { return it.rows }
+        val data = request("$API/users/current/".toHttpUrl(), token, optionalClient)
         val id = (data.optJSONObject("content") ?: data.optJSONObject("user") ?: data).optLong("id")
         if (id <= 0) throw IOException("Не удалось определить профиль ReManga.")
-        val response = request("$API/users/$id/user_bookmarks/".toHttpUrl(), signedIn(identity), checkClient)
+        val response = request("$API/users/$id/user_bookmarks/".toHttpUrl(), signedIn(identity), optionalClient)
         val items = response.optJSONArray("results") ?: response.optJSONArray("content")
-            ?: throw IOException("Не удалось загрузить полки ReManga.")
-        return items.objects().mapNotNull { item ->
+            ?: throw IOException("Не удалось загрузить разделы закладок ReManga.")
+        val rows = items.objects().mapNotNull { item ->
             val name = item.text("name")
             val key = item.optLong("id", -1)
             if (name.isBlank() || key < 0) null else Shelf(key, name)
         }.distinctBy { it.id }
+        if (identity == null || cacheIdentity() != identity) throw LoginRequired(SIGN_IN)
+        sections = Sections(identity, now, rows)
+        return rows
     }
 
     fun save(identity: List<Byte>, action: SiteChange) {
@@ -197,7 +228,8 @@ internal class ReMangaClient(
     private fun request(url: HttpUrl, token: String?, transport: OkHttpClient): JSONObject {
         require(url.isHttps && url.host == "api.remanga.org" && url.port == 443 &&
             url.username.isEmpty() && url.password.isEmpty() &&
-            (url.encodedPath.startsWith("/api/v2/") || url.encodedPath.matches(Regex("/api/titles/volumes/[0-9]+/"))))
+            ((token == null && url.encodedPath == "/api/forms/titles/") ||
+                url.encodedPath.startsWith("/api/v2/") || url.encodedPath.matches(Regex("/api/titles/volumes/[0-9]+/"))))
         val target = if (token != null && url.encodedPath == "/api/v2/titles/chapters/") {
             url.newBuilder().setQueryParameter("user_data", "1").build()
         } else url

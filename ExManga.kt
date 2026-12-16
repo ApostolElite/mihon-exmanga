@@ -74,21 +74,63 @@ class ExManga : HttpSource(), ConfigurableSource {
     private val actions by lazy { ReMangaActions(remanga) {
         for (slot in slots) synchronized(slot) { slot.value = null }
     } }
-    override fun getFilterList() = catalogFilters()
-    override suspend fun getPopularManga(page: Int) = listing(page,"","-score")
+    private val catalogOptions by lazy {
+        CatalogOptions({ prefs.getString("public_options_v1", null) },
+            { prefs.edit().putString("public_options_v1", it).apply() }, remanga::publicOptions)
+    }
+    override fun getFilterList() = catalogFilters(catalogOptions.current(), remanga.optionalShelves(remanga.cacheIdentity()))
+
+    // Kuchie supplies one flat grid. Insert one short, grouped preview only
+    // in Popular and keep the original locators for the library and details.
+    private class Preview(val owner: List<Byte>, val urls: Set<String>)
+    @Volatile private var preview: Preview? = null
+
+    private fun bookmarked(identity: List<Byte>): List<SManga> {
+        val sections = remanga.optionalShelves(identity)
+        if (sections.isEmpty()) return emptyList()
+        val url = "$API/search/catalog/".toHttpUrl().newBuilder()
+            .addQueryParameter("page", "1").addQueryParameter("count", "12")
+            .addQueryParameter("ordering", "-chapter_date")
+        for (section in sections) url.addQueryParameter("bookmarks", section.id.toString())
+        val data = remanga.personalCatalog(url.build(), identity)
+        val groups = data.getJSONArray("results").objects().filter { it.text("dir").isNotEmpty() }
+            .groupBy { it.optLong("bookmark_type", -1) }
+        return sections.flatMap { section ->
+            groups[section.id].orEmpty().map { row ->
+                manga(row).apply { title = "[${section.name}] $title" }
+            }
+        }.distinctBy { it.url }.take(12)
+    }
+
+    override suspend fun getPopularManga(page: Int) = withContext(Dispatchers.IO) {
+        val regular = listing(page, "", "-score")
+        val owner = remanga.cacheIdentity()
+        if (owner == null || !prefs.getBoolean("re_preview", true)) {
+            preview = null
+            return@withContext regular
+        }
+        if (page == 1) {
+            val first = try {
+                bookmarked(owner)
+            } catch (_: IOException) {
+                emptyList()
+            } catch (_: org.json.JSONException) {
+                emptyList()
+            }
+            if (owner != remanga.cacheIdentity()) return@withContext regular
+            preview = Preview(owner, first.map { it.url }.toSet())
+            MangasPage((first + regular.mangas).distinctBy { it.url }, regular.hasNextPage)
+        } else {
+            val seen = preview?.takeIf { it.owner == owner }?.urls.orEmpty()
+            MangasPage(regular.mangas.filterNot { it.url in seen }, regular.hasNextPage)
+        }
+    }
+
     override suspend fun getLatestUpdates(page: Int) = listing(page,"","-chapter_date")
     override suspend fun getSearchManga(page: Int, query: String, filters: FilterList): MangasPage {
         val url = "$API/search/catalog/".toHttpUrl().newBuilder()
         val identity = remanga.cacheIdentity()
         val filtered = withContext(Dispatchers.IO) { filters.catalogQuery(url, remanga, identity) }
-        if (filters.filterIsInstance<ExShelf>().any { it.state }) return withContext(Dispatchers.IO) {
-            if (!account.hasSession) throw IOException("Откройте ⋯ → Настройки в каталоге ExManga. Введите почту и пароль.")
-            val skip = (page - 1) * 50
-            val data = account.get("$EX/bookmark?skip=$skip&take=50") as JSONObject
-            val items = data.getJSONArray("result").objects().filter { it.optInt("type") > 0 }
-                .mapNotNull { it.optJSONObject("manga") }.filter { it.text("dir").isNotBlank() }
-            MangasPage(items.map(::manga), skip + 50 < data.getInt("total"))
-        }
         val input = query.trim()
         if (input.startsWith("$SITE/manga/")) {
             val dir = input.toHttpUrl().pathSegments[1]
@@ -217,7 +259,9 @@ class ExManga : HttpSource(), ConfigurableSource {
                 allHidden = entries.isNotEmpty() && visible.isEmpty(),
                 volumeGuide = prefs.getBoolean("volume_guide", true), hideLocked = hide,
                 shelf = if (showRead && identity != null && (data?.optLong("bookmark_type") ?: 0) > 0)
-                    "В закладках ReManga" else null)
+                    remanga.cachedShelf(data!!.optLong("bookmark_type"))?.let { name ->
+                        "Закладки · " + name.filter { it.isLetterOrDigit() || it in " .,-" }.take(45)
+                    } ?: "В закладках ReManga" else null)
         }
         val showExDate = prefs.getBoolean("ex_date", true)
         val showVolume = prefs.getBoolean("show_volume", true)
@@ -295,6 +339,7 @@ class ExManga : HttpSource(), ConfigurableSource {
             check.key = RE_CHECK
             check.setDefaultValue(false)
             check.setOnPreferenceChangeListener { _, _ ->
+                remanga.resetShelves()
                 remanga.checkLogin()
                 refreshRe()
                 false
@@ -302,6 +347,7 @@ class ExManga : HttpSource(), ConfigurableSource {
             screen.addPreference(check)
             refreshRe()
             toggle("card_balance", "Баланс в карточке", "Первая строка под WebView. Сумма видна до обновления тайтла.")
+            toggle("re_preview", "Закладки в начале каталога", "До 12 обновлённых тайтлов по разделам ReManga. Все закладки доступны в фильтрах.")
             toggle("re_marks", "Отметки ReManga", "Прочитанные главы и закладка сайта в карточке. Обновите тайтл.")
             actions.settings(screen)
             refreshLogin = { refreshEx(); refreshRe() }
