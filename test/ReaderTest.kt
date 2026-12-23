@@ -215,8 +215,9 @@ fun main(args: Array<String>) {
         check(url == "$EX/chapter?id=85")
         JSONArray("""[{"link":"https://exmanga.org/extra.jpg"}]""")
     }
-    check(purchased.pages(41,true,85,true).single().endsWith("/member.jpg"))
-    check(purchased.pages(41,true,85,false).single().endsWith("/extra.jpg"))
+    val marked = mutableListOf<Long>()
+    check(purchased.pages(41,true,85,true) { marked += it }.single().endsWith("/member.jpg"))
+    check(purchased.pages(41,true,85,false) { marked += it }.single().endsWith("/extra.jpg"))
     check(purchased.pages(41,false,85,true).single().endsWith("/member.jpg"))
     for (response in listOf("{}", """{"pages":[]}""", """{"pages":[[]]}""",
         """{"pages":[{"link":"https://img.reimg.org/one.jpg"},{}]}""")) {
@@ -225,14 +226,19 @@ fun main(args: Array<String>) {
             attempts += it
             JSONArray("""[{"link":"https://exmanga.org/extra.jpg"}]""")
         }
-        check(fallbackReader.pages(41,true,85,true) == listOf("https://exmanga.org/extra.jpg"))
+        check(fallbackReader.pages(41,true,85,true) { marked += it } == listOf("https://exmanga.org/extra.jpg"))
         check(attempts == listOf("$API/titles/chapters/41/", "$EX/chapter?id=85"))
     }
     val exMissing = Reader({ JSONObject("""{"pages":[{"link":"https://img.reimg.org/open.jpg"}]}""") }) {
         throw java.io.IOException("ExManga недоступна")
     }
-    check(exMissing.pages(41,true,85,false,matched=true).single().endsWith("/open.jpg"))
+    check(exMissing.pages(41,true,85,false,matched=true) { marked += it }.single().endsWith("/open.jpg"))
     check(runCatching { exMissing.pages(85,true,85,false,matched=false) }.isFailure)
+    val ambiguous = Reader({ JSONObject("""{"pages":[{"link":"https://exmanga.org/a"}]}""") }) { error("ex") }
+    ambiguous.pages(99,false) { marked += it }
+    val mirrored = Reader({ error("re") }) { JSONArray("""[{"link":"https://img.reimg.org/b"}]""") }
+    mirrored.pages(12,true,12) { marked += it }
+    check(marked == listOf(41L,41L))
     val bothEmpty = Reader({ JSONObject() }) { JSONArray() }
     val problem = runCatching { bothEmpty.pages(41,true,85,true) }.exceptionOrNull()?.message.orEmpty()
     check("ExManga" in problem && "ReManga" in problem)

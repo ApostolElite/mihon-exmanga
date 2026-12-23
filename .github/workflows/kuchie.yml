@@ -1,0 +1,55 @@
+name: Kuchie iOS with ReManga completion
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['kuchie/read.patch']
+permissions:
+  contents: read
+jobs:
+  ios:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: extension
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: kuchie-app/Kuchie
+          ref: 3001f83da68bcf54a528e61f60a8fe93e069dc28
+          persist-credentials: false
+          path: app
+      - name: Apply reader changes
+        run: cd app && git apply ../extension/kuchie/read.patch
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.50.3'
+          cache: true
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Build unsigned iPhone app
+        working-directory: app
+        run: |
+          tool/bootstrap
+          dart tool/check_remanga.dart
+          ios/MihonRuntime/prepare.sh
+          flutter build ios --release --no-codesign
+          tool/embed_entitlements
+          test -f build/ios/iphoneos/Runner.app/KuchieMihonRuntime/KuchieExtensionRuntime.jar
+          mkdir Payload
+          cp -R build/ios/iphoneos/Runner.app Payload/
+          zip -qry Kuchie-ReManga.ipa Payload
+          shasum -a 256 Kuchie-ReManga.ipa > Kuchie-ReManga.ipa.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Kuchie-ReManga-unsigned
+          path: app/Kuchie-ReManga.ipa*
+          if-no-files-found: error

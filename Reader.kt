@@ -158,11 +158,18 @@ internal class Reader(val re: (String) -> JSONObject, val ex: (String) -> Any) {
     }
 
     fun pages(id: Long, useEx: Boolean, exId: Long? = null, checkRe: Boolean = false,
-        buyLinks: Boolean = true, matched: Boolean = checkRe, dir: String? = null): List<String> {
+        buyLinks: Boolean = true, matched: Boolean = checkRe, dir: String? = null,
+        onRe: (Long) -> Unit = {}): List<String> {
+        fun official() = fromRe(id, buyLinks).also { urls ->
+            if (urls.isNotEmpty() && urls.none {
+                val host = it.toHttpUrl().host
+                host == "exmanga.org" || host.endsWith(".exmanga.org")
+            }) onRe(id)
+        }
         require(id > 0 && (exId == null || exId > 0))
         if (exId == null) {
             try {
-                return fromRe(id, buyLinks)
+                return official()
             } catch (original: IOException) {
                 // A library entry can predate the copy in ExManga. Only a
                 // fresh history match on the exact ID can enable this route.
@@ -186,14 +193,14 @@ internal class Reader(val re: (String) -> JSONObject, val ex: (String) -> Any) {
             if (!useEx) throw IOException("ExManga выключен. Обновите список глав.")
             return fromEx(exId)
         }
-        if (!useEx) return fromRe(id, buyLinks)
+        if (!useEx) return official()
         // Each service gets at most one attempt. Do not mix partial page lists
         // or guess the other service's ID from an ExManga-only record.
         val firstError = try {
-            return if (checkRe) fromRe(id, buyLinks) else fromEx(exId)
+            return if (checkRe) official() else fromEx(exId)
         } catch (e: IOException) { e }
         try {
-            return if (checkRe) fromEx(exId) else fromRe(id, buyLinks)
+            return if (checkRe) fromEx(exId) else official()
         } catch (e: IOException) {
             val reError = if (checkRe) firstError else e
             val exError = if (checkRe) e else firstError

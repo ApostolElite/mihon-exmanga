@@ -285,7 +285,26 @@ class ExManga : HttpSource(), ConfigurableSource {
         SMangaUpdate(info,list)
     }
 
+    // A grant belongs to one successful page response, not a catalog row.
+    private class Grant(val chapter: Long, val owner: List<Byte>)
+    private val grants = linkedMapOf<String, Grant>()
+    private val autoRead get() = prefs.getBoolean("re_auto_read", false)
+    private fun grant(id: Long, owner: List<Byte>): String = synchronized(grants) {
+        while (grants.size >= 64) grants.remove(grants.keys.first())
+        val key = "/kuchie-read/" + java.util.UUID.randomUUID()
+        grants[key] = Grant(id, owner)
+        key
+    }
+
     override suspend fun getPageList(chapter: SChapter) = withContext(Dispatchers.IO) {
+        if (chapter.url.startsWith("/kuchie-read/")) {
+            val item = synchronized(grants) { grants.remove(chapter.url) }
+            if (item != null && autoRead && item.owner == remanga.cacheIdentity()) {
+                remanga.save(item.owner, SiteChange.Read(listOf(item.chapter)))
+                for (slot in slots) synchronized(slot) { slot.value = null }
+            }
+            return@withContext emptyList<Page>()
+        }
         val path = chapter.url.substringBefore('#')
         val id = path.substringAfterLast('/').toLong()
         val dir = if (path.startsWith("/manga/")) (SITE + path).toHttpUrl().pathSegments
@@ -298,8 +317,13 @@ class ExManga : HttpSource(), ConfigurableSource {
         }
         val onlyEx = chapter.memo["onlyEx"]?.jsonPrimitive?.booleanOrNull ?: (chapter.scanlator == "ExManga")
         val checkRe = prefs.getBoolean("check_purchase", true) && !onlyEx
-        reader.pages(id, enabled, exId, checkRe, prefs.getBoolean("buy_links", true),
-            matched = exId != null && !onlyEx, dir = dir).mapIndexed { i,url -> Page(i,"",url) }
+        val owner = if (autoRead) remanga.cacheIdentity() else null
+        var official: Long? = null
+        val urls = reader.pages(id, enabled, exId, checkRe, prefs.getBoolean("buy_links", true),
+            matched = exId != null && !onlyEx, dir = dir) { official = it }
+        val marker = if (owner != null && owner == remanga.cacheIdentity() && autoRead)
+            official?.let { grant(it, owner) }.orEmpty() else ""
+        urls.mapIndexed { i,url -> Page(i, if (i == 0) marker else "", url) }
     }
 
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
@@ -315,6 +339,7 @@ class ExManga : HttpSource(), ConfigurableSource {
                     prefs.edit().putBoolean(k,v as Boolean).apply()
                     if (k == "ex" && !v) account.signOut()
                     if (k == REMEMBER_EX) account.updatePersistence()
+                    if (k == RE_WEB || k == "re_auto_read") synchronized(grants) { grants.clear() }
                     if (k == RE_WEB) { remanga.resetCheck(); actions.resetSession() }
                     if (k == "ex" || k == RE_WEB || k == REMEMBER_EX) refreshLogin?.invoke()
                     true
@@ -349,6 +374,7 @@ class ExManga : HttpSource(), ConfigurableSource {
             toggle("card_balance", "Баланс в карточке", "Первая строка под WebView. Сумма видна до обновления тайтла.")
             toggle("re_preview", "Закладки в начале каталога", "До 12 обновлённых тайтлов по разделам ReManga. Все закладки доступны в фильтрах.")
             toggle("re_marks", "Отметки ReManga", "Прочитанные главы и закладка сайта в карточке. Обновите тайтл.")
+            toggle("re_auto_read", "Автоотметка на ReManga", "Только в сборке Kuchie с поддержкой дочитывания. Только онлайн-главы с ReManga.", false)
             actions.settings(screen)
             refreshLogin = { refreshEx(); refreshRe() }
         }

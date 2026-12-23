@@ -290,6 +290,17 @@ class KuchieTest {
             """).toString().contains("browser")) throw new AssertionError("Session in page response");
         if (!chapters.toString().contains("Прочитано на ReManga")) throw new AssertionError("No read marker");
         testSync(apk);
+        String get = "{\"method\":\"getPageList\",\"chapterData\":{\"url\":\"%s\",\"name\":\"Member\"}}";
+        toggle(apk, "re_auto_read", true);
+        String ticket = invoke(apk, get.formatted("/manga/demo/789")).at("/0/url").asText();
+        if (!ticket.startsWith("/kuchie-read/") || writes != 2) throw new AssertionError("Preload " + ticket);
+        invoke(apk, get.formatted(ticket));
+        invoke(apk, get.formatted(ticket));
+        if (writes != 3) throw new AssertionError("Completion");
+        String old = invoke(apk, get.formatted("/manga/demo/789")).at("/0/url").asText();
+        toggle(apk, "re_auto_read", false);
+        invoke(apk, get.formatted(old));
+        if (writes != 3) throw new AssertionError("Disabled");
         for (boolean web : new boolean[]{false, true}) {
             invoke(apk, """
                 {"method":"setPreferenceManga","preferences":[
@@ -536,7 +547,7 @@ class KuchieTest {
                 var body = json.readTree(buf.readUtf8());
                 if (writes == 0 && path.equals("/api/users/bookmarks/") && body.path("type").asInt()==15
                     && body.path("title").asInt()==91) writes++;
-                else if (writes == 1 && path.equals("/api/activity/views/") && body.at("/chapter_ids/0").asInt()==789
+                else if ((writes == 1 || writes == 2) && path.equals("/api/activity/views/") && body.at("/chapter_ids/0").asInt()==789
                     && body.path("chapter_ids").size()==1) writes++;
                 else throw new AssertionError("Unexpected request " + path + body);
                 return new Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
