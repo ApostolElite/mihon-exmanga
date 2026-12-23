@@ -1,21 +1,35 @@
-name: Kuchie iOS with ReManga completion
+name: Build Kuchie ReManga
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: macOS 15 build host
+        type: choice
+        default: macos-15
+        options: [macos-15, macos-15-intel]
   push:
     branches: [main]
     paths: ['kuchie/read.patch', '.github/workflows/kuchie.yml']
+
 permissions:
   contents: read
+concurrency:
+  group: kuchie-ios-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
-    runs-on: macos-15
+    # Select a different host pool with [intel] when ARM hosts are unavailable.
+    runs-on: ${{ inputs.runner || (contains(github.event.head_commit.message, '[intel]') && 'macos-15-intel') || 'macos-15' }}
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout extension
+        uses: actions/checkout@v4
         with:
           path: extension
           persist-credentials: false
-      - uses: actions/checkout@v4
+      - name: Checkout Kuchie
+        uses: actions/checkout@v4
         with:
           repository: kuchie-app/Kuchie
           ref: 3001f83da68bcf54a528e61f60a8fe93e069dc28
@@ -36,21 +50,61 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-      - name: Build unsigned iPhone app
+      - name: Cache iOS runtime archives
+        uses: actions/cache@v4
+        with:
+          path: app/ios/MihonRuntime/.archives
+          key: kuchie-ios-runtime-${{ hashFiles('app/ios/MihonRuntime/prepare.sh', 'app/ios/MihonRuntime/fetch_server.sh') }}
+      - name: Cache Swift dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/org.swift.swiftpm
+          key: swiftpm-${{ runner.arch }}-${{ hashFiles('app/pubspec.lock', 'app/ios/**/Package.resolved') }}
+      - name: Generate Dart code and test read completion
         working-directory: app
         run: |
           tool/bootstrap
           dart tool/check_remanga.dart
-          ios/MihonRuntime/prepare.sh
-          flutter build ios --release --no-codesign
+      - name: Verify archives and prepare runtime
+        working-directory: app
+        run: ios/MihonRuntime/prepare.sh
+      - name: Build unsigned iPhone app
+        working-directory: app
+        run: flutter build ios --release --no-codesign
+      - name: Check runtime and package IPA
+        working-directory: app
+        run: |
           tool/embed_entitlements
+          test -f build/ios/iphoneos/Runner.app/Frameworks/OpenJDKRuntime.framework/OpenJDKRuntime
           test -f build/ios/iphoneos/Runner.app/KuchieMihonRuntime/KuchieExtensionRuntime.jar
           mkdir Payload
-          cp -R build/ios/iphoneos/Runner.app Payload/
+          cp -R build/ios/iphoneos/Runner.app Payload/Kuchie.app
           zip -qry Kuchie-ReManga.ipa Payload
+          unzip -tq Kuchie-ReManga.ipa
           shasum -a 256 Kuchie-ReManga.ipa > Kuchie-ReManga.ipa.sha256
       - uses: actions/upload-artifact@v4
         with:
-          name: Kuchie-ReManga-unsigned
+          name: Kuchie-ReManga-unsigned-${{ github.run_number }}
           path: app/Kuchie-ReManga.ipa*
+          compression-level: 0
           if-no-files-found: error
+  release:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Kuchie-ReManga-unsigned-${{ github.run_number }}
+      - name: Publish versioned build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum -c Kuchie-ReManga.ipa.sha256
+          gh release create "kuchie-2.6.0-b${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}" \
+            Kuchie-ReManga.ipa Kuchie-ReManga.ipa.sha256 \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Kuchie 2.6.0 · ReManga · Build $GITHUB_RUN_NUMBER" \
+            --notes "Неофициальная сборка для iOS. IPA нужно подписать. [Исходники Kuchie, патч и инструкция](https://github.com/$GITHUB_REPOSITORY/tree/$GITHUB_SHA/kuchie)."
