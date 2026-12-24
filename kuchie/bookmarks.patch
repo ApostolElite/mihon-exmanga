@@ -1,0 +1,1238 @@
+diff --git a/lib/src/features/library/presentation/library/library_screen.dart b/lib/src/features/library/presentation/library/library_screen.dart
+index b2fbdf7..95e0098 100644
+--- a/lib/src/features/library/presentation/library/library_screen.dart
++++ b/lib/src/features/library/presentation/library/library_screen.dart
+@@ -38,6 +38,7 @@ import '../../../../widgets/shell/top_tabs.dart';
+ import '../../../../widgets/shell/update_banner_state.dart';
+ import '../../../../widgets/touch_tab_pager.dart';
+ import '../../../local_collection/data/local_library_bridge.dart';
++import '../../../local_collection/presentation/remanga_library.dart';
+ import '../../../manga_book/data/updates/updates_repository.dart';
+ import '../../../manga_book/widgets/update_status_popup_menu.dart';
+ import '../../../offline/data/server_reachability.dart';
+@@ -106,7 +107,7 @@ Widget _libraryBody(
+       : null;
+   // Local mode has no server to report on.
+   final banners = ref.watch(localLibraryActiveProvider)
+-      ? const <Widget>[]
++      ? const <Widget>[ReLibraryButton()]
+       : [
+           ServerUnreachableBanner(
+             onRetry: () => ref.invalidate(
+@@ -351,9 +352,16 @@ class LibraryScreen extends HookConsumerWidget {
+       lastRunning.value = running;
+     });
+ 
+-    return groupType == LibraryGroup.byDefault
++    final bookmarks = useState(false);
++    final local = ref.watch(localLibraryActiveProvider);
++    if (local && bookmarks.value) {
++      return ReLibrary(back: () => bookmarks.value = false);
++    }
++    final library = groupType == LibraryGroup.byDefault
+         ? _DefaultLibraryScreen(categoryId: categoryId)
+         : _GroupedLibraryScreen(groupType: groupType);
++    if (!local) return library;
++    return ReLibraryScope(open: () => bookmarks.value = true, child: library);
+   }
+ }
+ 
+@@ -511,10 +519,13 @@ class _DefaultLibraryToggledSearch extends HookConsumerWidget {
+             child: Emoticons(
+               illustration: KuchieCharacterPhase.empty,
+               title: context.l10n.noVisibleCategories,
+-              button: TextButton(
+-                onPressed: () => const EditCategoriesRoute().push(context),
+-                child: Text(context.l10n.categories),
+-              ),
++              button: Column(mainAxisSize: MainAxisSize.min, children: [
++                const ReLibraryButton(),
++                TextButton(
++                  onPressed: () => const EditCategoriesRoute().push(context),
++                  child: Text(context.l10n.categories),
++                ),
++              ]),
+             ),
+           );
+         } else {
+@@ -776,10 +787,13 @@ class _DefaultLibraryStickySearch extends HookConsumerWidget {
+               body: Emoticons(
+                 illustration: KuchieCharacterPhase.empty,
+                 title: context.l10n.noVisibleCategories,
+-                button: TextButton(
+-                  onPressed: () => const EditCategoriesRoute().push(context),
+-                  child: Text(context.l10n.categories),
+-                ),
++                button: Column(mainAxisSize: MainAxisSize.min, children: [
++                  const ReLibraryButton(),
++                  TextButton(
++                    onPressed: () => const EditCategoriesRoute().push(context),
++                    child: Text(context.l10n.categories),
++                  ),
++                ]),
+               ),
+             ),
+           );
+@@ -1053,10 +1067,13 @@ class _GroupedLibraryToggledSearch extends HookConsumerWidget {
+               body: Emoticons(
+                 illustration: KuchieCharacterPhase.empty,
+                 title: context.l10n.noVisibleCategories,
+-                button: TextButton(
+-                  onPressed: () => const EditCategoriesRoute().push(context),
+-                  child: Text(context.l10n.categories),
+-                ),
++                button: Column(mainAxisSize: MainAxisSize.min, children: [
++                  const ReLibraryButton(),
++                  TextButton(
++                    onPressed: () => const EditCategoriesRoute().push(context),
++                    child: Text(context.l10n.categories),
++                  ),
++                ]),
+               ),
+             ),
+           );
+@@ -1295,10 +1312,13 @@ class _GroupedLibraryStickySearch extends HookConsumerWidget {
+               body: Emoticons(
+                 illustration: KuchieCharacterPhase.empty,
+                 title: context.l10n.noVisibleCategories,
+-                button: TextButton(
+-                  onPressed: () => const EditCategoriesRoute().push(context),
+-                  child: Text(context.l10n.categories),
+-                ),
++                button: Column(mainAxisSize: MainAxisSize.min, children: [
++                  const ReLibraryButton(),
++                  TextButton(
++                    onPressed: () => const EditCategoriesRoute().push(context),
++                    child: Text(context.l10n.categories),
++                  ),
++                ]),
+               ),
+             ),
+           );
+diff --git a/lib/src/features/local_collection/data/remanga_shelves.dart b/lib/src/features/local_collection/data/remanga_shelves.dart
+new file mode 100644
+index 0000000..dd7d82f
+--- /dev/null
++++ b/lib/src/features/local_collection/data/remanga_shelves.dart
+@@ -0,0 +1,284 @@
++// Mozilla Public License 2.0, https://mozilla.org/MPL/2.0/
++import 'dart:convert';
++import 'dart:io';
++
++typedef Json = Map<String, dynamic>;
++typedef Fetch = Future<Json> Function(
++  String path,
++  Map<String, String> query,
++  String method,
++  Json? body,
++);
++
++int? number(Object? x) => int.tryParse('$x');
++String label(Object? x) => x is Map
++    ? label(x['name'])
++    : x is String
++    ? x.trim()
++    : '';
++
++String? sessionToken(String? cookies) {
++  for (final pair in (cookies ?? '').split(';').reversed) {
++    final split = pair.indexOf('=');
++    if (split < 0 ||
++        ![
++          'auth:token',
++          'auth%3atoken',
++        ].contains(pair.substring(0, split).trim().toLowerCase()))
++      continue;
++    final token = Uri.decodeComponent(pair.substring(split + 1))
++        .replaceAll('"', '')
++        .replaceFirst(RegExp(r'^Bearer '), '')
++        .trim();
++    if (token != 'null' &&
++        token != 'undefined' &&
++        RegExp(r'^[!-~]+$').hasMatch(token))
++      return token;
++  }
++  return null;
++}
++
++Future<Json> siteRequest(
++  String token,
++  String path,
++  Map<String, String> query,
++  String method,
++  Json? body,
++) async {
++  final client = HttpClient()..connectionTimeout = const Duration(seconds: 12);
++  try {
++    final req = await client.openUrl(
++      method,
++      Uri.https('api.remanga.org', path, query.isEmpty ? null : query),
++    );
++    req.followRedirects = false;
++    req.headers.set('Authorization', 'Bearer $token');
++    req.headers.set('x-client-name', 'web');
++    req.headers.set('Referer', 'https://remanga.org/');
++    req.headers.set('Accept', 'application/json');
++    if (body != null) {
++      req.headers.contentType = ContentType.json;
++      req.add(utf8.encode(jsonEncode(body)));
++    }
++    final res = await req.close().timeout(const Duration(seconds: 20));
++    if (res.statusCode == 401 || res.statusCode == 403)
++      throw const ShelfError('Проверьте вход и доступ в WebView ReManga.');
++    if (res.statusCode < 200 || res.statusCode >= 300)
++      throw ShelfError('ReManga ответила HTTP ${res.statusCode}.');
++    final raw = await utf8.decoder
++        .bind(res)
++        .join()
++        .timeout(const Duration(seconds: 20));
++    if (raw.trim().isEmpty && method != 'GET') return {};
++    final result = jsonDecode(raw) as Json;
++    if (result['success'] == false ||
++        result['error'] != null ||
++        result['errors'] != null)
++      throw const ShelfError('ReManga отклонила запрос.');
++    return result;
++  } finally {
++    client.close(force: true);
++  }
++}
++
++class ShelfError implements Exception {
++  final String message;
++  const ShelfError(this.message);
++}
++
++String? image(Object? value) {
++  if (value is Map) value = value['mid'] ?? value['low'] ?? value['high'];
++  if (value is! String || value.isEmpty) return null;
++  final uri = Uri.parse('https://remanga.org/').resolve(
++    value.startsWith('/') || value.contains('://') || value.startsWith('media/')
++        ? value
++        : 'media/$value',
++  );
++  if (uri.scheme != 'https' || uri.userInfo.isNotEmpty || uri.port != 443)
++    return null;
++  if (![
++    'remanga.org',
++    'reimg.org',
++    'reimg2.org',
++  ].any((d) => uri.host == d || uri.host.endsWith('.$d')))
++    return null;
++  return uri.toString();
++}
++
++Json card(Json row, int shelf, int page) {
++  final t = row['title'] is Json ? row['title'] as Json : row;
++  final id = number(t['id']);
++  final dir = label(t['dir']);
++  if (id == null ||
++      id <= 0 ||
++      dir.isEmpty ||
++      dir.contains('/') ||
++      dir.contains('\\') ||
++      dir == '.' ||
++      dir == '..')
++    throw const FormatException('title');
++  final total = number(row['read_progress_total']);
++  return {
++    'id': id,
++    'dir': dir,
++    'shelf': shelf,
++    'page': page,
++    'title': label(t['main_name'] ?? t['rus_name'] ?? t['name'] ?? dir),
++    'cover': image(t['cover'] ?? t['img']),
++    'kind': label(t['type']),
++    'year': number(t['issue_year']),
++    'status': label(t['status']),
++    'read': number(row['read_progress']) ?? ((total ?? 0) > 0 ? 0 : null),
++    'total': (total ?? 0) > 0 ? total : number(t['count_chapters']),
++  };
++}
++
++class ReShelfStore {
++  final File file;
++  final Fetch fetch;
++  ReShelfStore(this.file, this.fetch);
++  Future<Json?> load() async {
++    try {
++      final data = jsonDecode(await file.readAsString()) as Json;
++      if (data['schema'] == 1 &&
++          data['shelves'] is List &&
++          data['items'] is List &&
++          data['user'] is int)
++        return data;
++    } catch (_) {}
++    return null;
++  }
++
++  Future<void> save(Json data) async {
++    await file.parent.create(recursive: true);
++    final tmp = File(
++      '${file.path}.${DateTime.now().microsecondsSinceEpoch}.tmp',
++    );
++    await tmp.writeAsString(jsonEncode(data), flush: true);
++    await tmp.rename(file.path);
++  }
++
++  Future<Json> get(String path, [Map<String, String> query = const {}]) =>
++      fetch('/api/v2/$path/', query, 'GET', null);
++  Future<Json> page(int user, int shelf, int p) => get(
++    'users/$user/bookmarks',
++    {'type': '$shelf', 'page': '$p', 'ordering': '-chapter_date'},
++  );
++  Future<int> account() async {
++    final profile = await get('users/current');
++    final user = number(
++      (profile['content'] ?? profile['user'] ?? profile)['id'],
++    );
++    if (user == null || user <= 0)
++      throw const ShelfError('Не удалось определить аккаунт ReManga.');
++    return user;
++  }
++
++  Future<Json> sync(
++    Json? old, {
++    required bool full,
++    int? verifiedUser,
++    void Function(int)? progress,
++  }) async {
++    final user = verifiedUser ?? await account();
++    if (old?['user'] != user) old = null;
++    final response = await get('users/$user/user_bookmarks');
++    final shelves = <Json>[];
++    final entries = <int, Json>{};
++    for (final s in (response['results'] ?? response['content']) as List) {
++      final key = number(s['id']);
++      if (key == null || key < 0 || label(s['name']).isEmpty)
++        throw const FormatException('shelf');
++      shelves.add({'id': key, 'name': label(s['name'])});
++      final count = number(s['count']);
++      final previous = (old?['items'] as List? ?? [])
++          .cast<Json>()
++          .where((x) => x['shelf'] == key)
++          .toList();
++      if (count == 0) continue;
++      if (!full && old != null && count == previous.length) {
++        for (final row in previous) {
++          entries[row['id']] = row;
++        }
++        continue;
++      }
++      final seen = <int>{};
++      int p = 1;
++      while (true) {
++        if (p > 1000) throw const FormatException('pagination');
++        final data = await page(user, key, p);
++        final rows = (data['results'] as List).cast<Json>();
++        final before = seen.length;
++        for (final row in rows) {
++          final item = card(row, key, p);
++          seen.add(item['id']);
++          entries[item['id']] = item;
++        }
++        progress?.call(entries.length);
++        if (data['next'] == null || data['next'] == false || data['next'] == 0)
++          break;
++        if (before == seen.length) throw const FormatException('repeated page');
++        p++;
++      }
++      if (count != null && count > 0 && seen.isEmpty)
++        throw const FormatException('missing shelf');
++    }
++    if (shelves.isEmpty && old != null && (old['items'] as List).isNotEmpty) {
++      throw const FormatException('empty shelf response');
++    }
++    return {
++      'schema': 1,
++      'user': user,
++      'updated': DateTime.now().millisecondsSinceEpoch,
++      'shelves': shelves,
++      'items': entries.values.toList(),
++    };
++  }
++
++  // Recheck only the page the reader returned from. Do not infer a read
++  // from opening the title or increment the counter for an ExManga fallback.
++  Future<Json> recheck(Json data, Json item) async {
++    if (item['shelf'] == null) return data;
++    final response = await page(data['user'], item['shelf'], item['page'] ?? 1);
++    final fresh = <int, Json>{};
++    for (final row in (response['results'] as List).cast<Json>()) {
++      final updated = card(row, item['shelf'], item['page'] ?? 1);
++      fresh[updated['id']] = updated;
++    }
++    return {
++      ...data,
++      'items': [
++        for (final x in data['items'])
++          if (x['shelf'] == item['shelf']) fresh[x['id']] ?? x else x,
++      ],
++    };
++  }
++
++  Future<Json> move(Json data, Json item, int? target) async {
++    var id = number(item['id']);
++    if (id == null) {
++      final title = await get('titles/${item['dir']}');
++      if (title['dir'] != item['dir'])
++        throw const FormatException('wrong title');
++      id = number(title['id']);
++    }
++    if (id == null || id <= 0) throw const FormatException('id');
++    if (target != null &&
++        !(data['shelves'] as List).any((s) => s['id'] == target))
++      throw const FormatException('shelf');
++    await fetch(
++      '/api/users/bookmarks/',
++      {},
++      target == null ? 'DELETE' : 'POST',
++      target == null ? {'title': '$id'} : {'title': id, 'type': target},
++    );
++    return {
++      ...data,
++      'items': [
++        if (target != null) {...item, 'id': id, 'shelf': target, 'page': null},
++        for (final x in data['items'])
++          if (x['id'] != id && x['dir'] != item['dir']) x,
++      ],
++    };
++  }
++}
+diff --git a/lib/src/features/local_collection/presentation/remanga_library.dart b/lib/src/features/local_collection/presentation/remanga_library.dart
+new file mode 100644
+index 0000000..4147ab1
+--- /dev/null
++++ b/lib/src/features/local_collection/presentation/remanga_library.dart
+@@ -0,0 +1,708 @@
++// Mozilla Public License 2.0, https://mozilla.org/MPL/2.0/
++import 'dart:convert';
++import 'dart:io';
++
++import 'package:cached_network_image/cached_network_image.dart';
++import 'package:crypto/crypto.dart';
++import 'package:flutter/material.dart';
++import 'package:hooks_riverpod/hooks_riverpod.dart';
++
++import '../data/local_catalog.dart';
++import '../data/local_collection_providers.dart';
++import '../data/local_collection_services.dart';
++import '../data/local_library_bridge.dart';
++import '../data/local_network_settings.dart';
++import '../data/local_sources.dart';
++import '../data/remanga_shelves.dart';
++import 'local_source_actions.dart';
++
++const _source = ':2310050891939828026';
++
++class ReLibraryScope extends InheritedWidget {
++  const ReLibraryScope({super.key, required this.open, required super.child});
++  final VoidCallback open;
++  @override
++  bool updateShouldNotify(ReLibraryScope oldWidget) => oldWidget.open != open;
++}
++
++class ReLibraryButton extends StatelessWidget {
++  const ReLibraryButton({super.key});
++  @override
++  Widget build(BuildContext context) {
++    final scope = context.dependOnInheritedWidgetOfExactType<ReLibraryScope>();
++    if (scope == null) return const SizedBox.shrink();
++    return Center(
++      child: TextButton.icon(
++        onPressed: scope.open,
++        icon: const Icon(Icons.bookmarks_outlined, size: 17),
++        label: const Text('Закладки ReManga'),
++        style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
++      ),
++    );
++  }
++}
++
++class ReLibrary extends ConsumerStatefulWidget {
++  const ReLibrary({super.key, required this.back});
++  final VoidCallback back;
++  @override
++  ConsumerState<ReLibrary> createState() => _ReLibraryState();
++}
++
++class _ReLibraryState extends ConsumerState<ReLibrary>
++    with WidgetsBindingObserver {
++  Json? data;
++  bool busy = false;
++  String? error;
++  String? owner;
++  String filter = '';
++  int? selected;
++  int loaded = 0;
++  bool alpha = false;
++  static const device = -1;
++
++  @override
++  void initState() {
++    super.initState();
++    WidgetsBinding.instance.addObserver(this);
++    _load();
++  }
++
++  @override
++  void dispose() {
++    WidgetsBinding.instance.removeObserver(this);
++    super.dispose();
++  }
++
++  @override
++  void didChangeAppLifecycleState(AppLifecycleState state) {
++    if (state == AppLifecycleState.resumed && !busy) _load();
++  }
++
++  Future<String?> _token() async => sessionToken(
++    await LocalNetworkSettings.instance.siteCookies(
++      Uri.parse('https://remanga.org'),
++    ),
++  );
++  String _hash(String x) => sha256.convert(utf8.encode(x)).toString();
++  Future<void> _load({
++    bool full = false,
++    Json? item,
++    int? target,
++    bool edit = false,
++    bool checkPage = false,
++  }) async {
++    if (busy || !mounted) return;
++    setState(() {
++      busy = true;
++      error = null;
++      loaded = 0;
++    });
++    try {
++      final services = await ref.read(localCollectionServicesProvider.future);
++      final token = await _token();
++      if (!mounted) return;
++      final key = token == null ? null : _hash(token);
++      if (owner != key) {
++        setState(() {
++          owner = key;
++          data = null;
++          selected = null;
++        });
++        if (edit || checkPage)
++          throw const ShelfError('Аккаунт изменился. Обновите список.');
++      }
++      if (token == null)
++        throw const ShelfError(
++          'Войдите на remanga.org через WebView в источнике ExManga и нажмите «Обновить».',
++        );
++      final folder = Directory(
++        '${services.sources.cacheDirectory.path}/remanga',
++      );
++      Future<Json> fetch(
++        String path,
++        Map<String, String> query,
++        String method,
++        Json? body,
++      ) async {
++        if (!mounted || await _token() != token)
++          throw const ShelfError('Вход изменился. Откройте закладки заново.');
++        return siteRequest(token, path, query, method, body);
++      }
++
++      // A refreshed WebView cookie does not invalidate hundreds of entries.
++      // Only reuse a snapshot after matching this session or confirming the user ID.
++      final binding = File('${folder.path}/current');
++      int? user;
++      if (await binding.exists()) {
++        final parts = (await binding.readAsString()).split(':');
++        if (parts.length == 2 && parts.first == key)
++          user = int.tryParse(parts.last);
++      }
++      int? verified;
++      if (user == null) {
++        verified = await ReShelfStore(binding, fetch).account();
++        user = verified;
++        await folder.create(recursive: true);
++        await binding.writeAsString('$key:$user', flush: true);
++      }
++      final store = ReShelfStore(File('${folder.path}/$user.json'), fetch);
++      final before = data ?? await store.load();
++      if (!mounted) return;
++      if (before != null) setState(() => data = before);
++      final age =
++          DateTime.now().millisecondsSinceEpoch -
++          (number(before?['updated']) ?? 0);
++      Json value;
++      if (edit && item != null && before != null) {
++        value = await store.move(before, item, target);
++      } else if (checkPage && item != null && before != null) {
++        value = await store.recheck(before, item);
++      } else {
++        if (!full &&
++            before != null &&
++            age >= 0 &&
++            age < const Duration(hours: 6).inMilliseconds)
++          return;
++        value = await store.sync(
++          before,
++          full: full,
++          verifiedUser: verified,
++          progress: (n) {
++            if (mounted) setState(() => loaded = n);
++          },
++        );
++      }
++      if (!mounted) return;
++      if (await _token() != token)
++        throw const ShelfError('Аккаунт изменился. Обновите список.');
++      await store.save(value);
++      if (!mounted) return;
++      setState(() {
++        data = value;
++        if (selected != device &&
++            !(value['shelves'] as List).any((s) => s['id'] == selected))
++          selected = null;
++      });
++      if (edit)
++        _message(
++          target == null
++              ? 'Закладка удалена с ReManga'
++              : 'Сохранено на ReManga',
++        );
++    } catch (e) {
++      if (!mounted) return;
++      setState(() {
++        error = e is ShelfError
++            ? e.message
++            : 'Не удалось обновить закладки. Проверьте соединение и повторите.';
++        if (e is ShelfError &&
++            (error!.contains('изменил') || error!.contains('вход и доступ')))
++          data = null;
++      });
++    } finally {
++      if (mounted) setState(() => busy = false);
++    }
++  }
++
++  void _message(String message) {
++    if (mounted)
++      ScaffoldMessenger.of(context)
++          .showSnackBar(SnackBar(content: Text(message)));
++  }
++
++  Future<LocalExtension> _extension(LocalCollectionServices services) async {
++    for (final source in await services.sources.sources()) {
++      if (source.enabled &&
++          source.id.endsWith(_source) &&
++          source.homepage?.host == 'remanga.org')
++        return source;
++    }
++    throw const ShelfError(
++      'Установите и включите расширение ExManga для Kuchie.',
++    );
++  }
++
++  LocalSeriesSource _sourceOf(LocalExtension ext, Json item) {
++    final locator = Uri(pathSegments: ['', 'manga', item['dir'] as String])
++        .toString();
++    return LocalSeriesSource(
++      sourceId: ext.id,
++      mangaId: _hash(locator),
++      locator: locator,
++      sourceName: ext.name,
++      cover: item['cover'] == null ? null : Uri.tryParse(item['cover']),
++    );
++  }
++
++  Future<void> _open(Json item) async {
++    try {
++      final services = await ref.read(localCollectionServicesProvider.future);
++      final ext = await _extension(services);
++      final source = _sourceOf(ext, item);
++      final manga = services.sources
++          .restoreSeries(ext, source, item['title'])
++          .manga;
++      if (!mounted) return;
++      await openLocalSourceManga(context, services, ext, manga);
++      if (!mounted) return;
++      ref.invalidate(localLibraryIndexProvider);
++      if (item['shelf'] != null && !busy)
++        await _load(item: item, checkPage: true);
++    } catch (e) {
++      _message(
++        e is ShelfError
++            ? e.message
++            : 'Не удалось открыть тайтл. Проверьте источник ExManga.',
++      );
++    }
++  }
++
++  Future<bool> _confirm(String title, String message, String action) async =>
++      await showDialog<bool>(
++        context: context,
++        builder: (ctx) => AlertDialog(
++          title: Text(title),
++          content: Text(message),
++          actions: [
++            TextButton(
++              onPressed: () => Navigator.pop(ctx, false),
++              child: const Text('Отмена'),
++            ),
++            FilledButton(
++              onPressed: () => Navigator.pop(ctx, true),
++              child: Text(action),
++            ),
++          ],
++        ),
++      ) ??
++      false;
++
++  Future<void> _import(List<Json> rows) async {
++    if (busy || rows.isEmpty) return;
++    if (!await _confirm(
++          'Добавить в Kuchie?',
++          'Выбрано тайтлов: ${rows.length}. Добавятся только отсутствующие. Главы скачиваться не будут.',
++          'Добавить',
++        ) ||
++        !mounted)
++      return;
++    setState(() => busy = true);
++    var added = 0;
++    try {
++      final services = await ref.read(localCollectionServicesProvider.future);
++      final ext = await _extension(services);
++      final saved = {
++        for (final x in await services.catalog.list())
++          if (x.inLibrary) x.id,
++      };
++      for (final item in rows) {
++        final source = _sourceOf(ext, item);
++        final id = localSourceSeriesId(ext, source.mangaId);
++        if (!saved.add(id)) continue;
++        await services.catalog.setInLibrary(
++          seriesId: id,
++          title: item['title'],
++          source: source,
++          inLibrary: true,
++        );
++        added++;
++      }
++      _message('Добавлено в Kuchie: $added');
++    } catch (e) {
++      _message(
++        e is ShelfError ? e.message : 'Импорт прерван. Добавлено: $added',
++      );
++    } finally {
++      if (mounted) {
++        ref.invalidate(localLibraryIndexProvider);
++        ref.read(localLibraryActionsProvider).changed?.call();
++        setState(() => busy = false);
++      }
++    }
++  }
++
++  Future<void> _change(Json item) async {
++    if (busy || data == null) return;
++    final result = await showModalBottomSheet<int>(
++      context: context,
++      showDragHandle: true,
++      builder: (ctx) => SafeArea(
++        child: ListView(
++          shrinkWrap: true,
++          children: [
++            ListTile(
++              title: Text(
++                item['title'],
++                maxLines: 2,
++                overflow: TextOverflow.ellipsis,
++              ),
++              subtitle: const Text('Раздел на ReManga'),
++            ),
++            for (final s in data!['shelves'])
++              ListTile(
++                leading: Icon(
++                  item['shelf'] == s['id']
++                      ? Icons.check_circle
++                      : Icons.bookmark_border,
++                ),
++                title: Text(s['name']),
++                onTap: () => Navigator.pop(ctx, s['id']),
++              ),
++            if (item['shelf'] != null)
++              ListTile(
++                leading: const Icon(Icons.delete_outline),
++                title: const Text('Убрать с ReManga'),
++                onTap: () => Navigator.pop(ctx, -2),
++              ),
++          ],
++        ),
++      ),
++    );
++    if (!mounted || result == null || result == item['shelf']) return;
++    if (result == -2 &&
++        !await _confirm(
++          'Убрать закладку с сайта?',
++          '«${item['title']}» останется в локальной библиотеке, если уже добавлена туда.',
++          'Убрать',
++        ))
++      return;
++    await _load(edit: true, item: item, target: result == -2 ? null : result);
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    final index = ref.watch(localLibraryIndexProvider).value;
++    final local = <String, Json>{};
++    if (index != null) {
++      for (final series in index.series.values) {
++        final source = series.source;
++        if (!series.inLibrary ||
++            source == null ||
++            !source.sourceId.endsWith(_source))
++          continue;
++        final parts = Uri.tryParse(source.locator)?.pathSegments;
++        if (parts == null || parts.length != 2 || parts.first != 'manga')
++          continue;
++        local[parts.last] = {
++          'dir': parts.last,
++          'title': series.title,
++          'cover': image(source.cover?.toString()),
++          'kind': 'Kuchie',
++        };
++      }
++    }
++    final rows = (data?['items'] as List? ?? []).cast<Json>();
++    final labels = <int, String>{
++      for (final shelf in data?['shelves'] ?? []) shelf['id']: shelf['name'],
++    };
++    final saved = {for (final x in rows) x['dir']: x};
++    final visible =
++        (selected == device
++                ? local.values.map((x) => saved[x['dir']] ?? x)
++                : rows.where((x) => selected == null || x['shelf'] == selected))
++            .where((x) => (x['title'] as String).toLowerCase().contains(filter))
++            .toList();
++    if (alpha)
++      visible.sort(
++        (a, b) => (a['title'] as String).toLowerCase().compareTo(
++          (b['title'] as String).toLowerCase(),
++        ),
++      );
++    final theme = Theme.of(context);
++    final time = DateTime.fromMillisecondsSinceEpoch(
++      number(data?['updated']) ?? 0,
++    );
++    Widget tab(int? key, String name, int n) => Padding(
++      padding: const EdgeInsets.only(right: 7),
++      child: ChoiceChip(
++        label: Text('$name  $n'),
++        selected: selected == key,
++        showCheckmark: false,
++        onSelected: (_) => setState(() => selected = key),
++      ),
++    );
++    return Scaffold(
++      appBar: AppBar(
++        leading: BackButton(onPressed: widget.back),
++        title: const Text('Закладки'),
++        actions: [
++          IconButton(
++            tooltip: 'Обновить',
++            onPressed: busy ? null : () => _load(full: true),
++            icon: const Icon(Icons.sync),
++          ),
++          PopupMenuButton<String>(
++            onSelected: (v) async {
++              if (v == 'import') {
++                await _import(visible);
++                return;
++              }
++              setState(() => alpha = v == 'alpha');
++            },
++            itemBuilder: (_) => [
++              const PopupMenuItem(
++                value: 'site',
++                child: Text('Порядок ReManga по разделам'),
++              ),
++              const PopupMenuItem(value: 'alpha', child: Text('По названию')),
++              PopupMenuItem(
++                value: 'import',
++                enabled: !busy && selected != device && visible.isNotEmpty,
++                child: const Text('Добавить показанные в Kuchie'),
++              ),
++            ],
++          ),
++        ],
++      ),
++      body: SafeArea(
++        top: false,
++        child: Column(
++          children: [
++            Padding(
++              padding: const EdgeInsets.fromLTRB(12, 4, 12, 6),
++              child: TextField(
++                onChanged: (v) =>
++                    setState(() => filter = v.trim().toLowerCase()),
++                decoration: InputDecoration(
++                  isDense: true,
++                  filled: true,
++                  hintText: 'Поиск в закладках',
++                  prefixIcon: const Icon(Icons.search),
++                  border: OutlineInputBorder(
++                    borderRadius: BorderRadius.circular(20),
++                    borderSide: BorderSide.none,
++                  ),
++                ),
++              ),
++            ),
++            SingleChildScrollView(
++              scrollDirection: Axis.horizontal,
++              padding: const EdgeInsets.symmetric(horizontal: 12),
++              child: Row(
++                children: [
++                  tab(null, 'Все', rows.length),
++                  for (final e in labels.entries)
++                    tab(
++                      e.key,
++                      e.value,
++                      rows.where((x) => x['shelf'] == e.key).length,
++                    ),
++                  tab(device, 'В Kuchie', local.length),
++                ],
++              ),
++            ),
++            if (busy) const LinearProgressIndicator(minHeight: 2),
++            Padding(
++              padding: const EdgeInsets.fromLTRB(12, 5, 12, 8),
++              child: Text(
++                error ??
++                    (busy
++                        ? 'Синхронизация ReManga${loaded > 0 ? ' · $loaded' : ''}'
++                        : data == null
++                        ? 'ReManga'
++                        : '${time.day}.${time.month.toString().padLeft(2, '0')} · ${TimeOfDay.fromDateTime(time).format(context)}   Удерживайте обложку для смены раздела'),
++                style: theme.textTheme.bodySmall?.copyWith(
++                  color: error == null
++                      ? theme.colorScheme.onSurfaceVariant
++                      : theme.colorScheme.error,
++                ),
++              ),
++            ),
++            Expanded(
++              child: RefreshIndicator(
++                onRefresh: () => _load(full: true),
++                child: LayoutBuilder(
++                  builder: (_, box) {
++                    if (visible.isEmpty)
++                      return ListView(
++                        physics: const AlwaysScrollableScrollPhysics(),
++                        children: [
++                          if (!busy)
++                            Padding(
++                              padding: const EdgeInsets.all(28),
++                              child: Center(
++                                child: Text(
++                                  error == null
++                                      ? 'Нет тайтлов'
++                                      : 'Потяните вниз для повтора',
++                                ),
++                              ),
++                            ),
++                        ],
++                      );
++                    final columns = (box.maxWidth / 125)
++                        .round()
++                        .clamp(2, 7)
++                        .toInt();
++                    final width =
++                        (box.maxWidth - 24 - 10 * (columns - 1)) / columns;
++                    return GridView.builder(
++                      key: PageStorageKey('re-$selected-$filter-$alpha'),
++                      physics: const AlwaysScrollableScrollPhysics(),
++                      padding: const EdgeInsets.fromLTRB(12, 2, 12, 100),
++                      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
++                        crossAxisCount: columns,
++                        crossAxisSpacing: 10,
++                        mainAxisSpacing: 12,
++                        mainAxisExtent:
++                            width * 1.44 +
++                            MediaQuery.textScalerOf(context).scale(13) * 4.3 +
++                            10,
++                      ),
++                      itemCount: visible.length,
++                      itemBuilder: (context, i) {
++                        final x = visible[i];
++                        final name = labels[x['shelf']] ?? 'Без закладки';
++                        final read = x['read'] ?? '–',
++                            total = x['total'] ?? '–';
++                        final info = [
++                          if (label(x['kind']).isNotEmpty) x['kind'],
++                          if (x['year'] != null) x['year'],
++                        ].join(' ');
++                        final status = label(x['status']);
++                        final color = status.startsWith('Заверш')
++                            ? Colors.green
++                            : status.startsWith('Приост')
++                            ? Colors.orange
++                            : theme.colorScheme.primary;
++                        return InkWell(
++                          onTap: () => _open(x),
++                          onLongPress: () => _change(x),
++                          child: Column(
++                            crossAxisAlignment: CrossAxisAlignment.start,
++                            children: [
++                              ClipRRect(
++                                borderRadius: BorderRadius.circular(12),
++                                child: SizedBox(
++                                  width: width,
++                                  height: width * 1.44,
++                                  child: Stack(
++                                    fit: StackFit.expand,
++                                    children: [
++                                      ColoredBox(
++                                        color: theme
++                                            .colorScheme
++                                            .surfaceContainerHighest,
++                                        child: x['cover'] == null
++                                            ? const Icon(Icons.menu_book)
++                                            : CachedNetworkImage(
++                                                imageUrl: x['cover'],
++                                                fit: BoxFit.cover,
++                                                memCacheWidth: 440,
++                                                httpHeaders: const {
++                                                  'Referer':
++                                                      'https://remanga.org/',
++                                                },
++                                                errorWidget: (_, _, _) =>
++                                                    const Icon(Icons.menu_book),
++                                              ),
++                                      ),
++                                      Positioned(
++                                        left: 5,
++                                        right: 5,
++                                        bottom: 5,
++                                        child: GestureDetector(
++                                          onTap: () => _change(x),
++                                          child: Container(
++                                            padding: const EdgeInsets.symmetric(
++                                              horizontal: 5,
++                                              vertical: 3,
++                                            ),
++                                            decoration: BoxDecoration(
++                                              color: Colors.black.withValues(
++                                                alpha: .76,
++                                              ),
++                                              borderRadius:
++                                                  BorderRadius.circular(7),
++                                            ),
++                                            child: Row(
++                                              children: [
++                                                if (local.containsKey(x['dir']))
++                                                  const Icon(
++                                                    Icons.check,
++                                                    size: 13,
++                                                    color:
++                                                        Colors.lightGreenAccent,
++                                                  ),
++                                                Expanded(
++                                                  child: Text(
++                                                    name,
++                                                    maxLines: 1,
++                                                    overflow:
++                                                        TextOverflow.ellipsis,
++                                                    style: const TextStyle(
++                                                      color: Colors.white,
++                                                      fontSize: 11,
++                                                    ),
++                                                  ),
++                                                ),
++                                                const Icon(
++                                                  Icons.expand_more,
++                                                  size: 13,
++                                                  color: Colors.white,
++                                                ),
++                                              ],
++                                            ),
++                                          ),
++                                        ),
++                                      ),
++                                    ],
++                                  ),
++                                ),
++                              ),
++                              const SizedBox(height: 5),
++                              Row(
++                                children: [
++                                  Expanded(
++                                    child: Text(
++                                      info,
++                                      overflow: TextOverflow.ellipsis,
++                                      maxLines: 1,
++                                      style: const TextStyle(fontSize: 10.5),
++                                    ),
++                                  ),
++                                  if (status.isNotEmpty)
++                                    Tooltip(
++                                      message: status,
++                                      child: Icon(
++                                        Icons.circle,
++                                        size: 7,
++                                        color: color,
++                                      ),
++                                    ),
++                                  const SizedBox(width: 3),
++                                  Text(
++                                    '$read/$total',
++                                    style: const TextStyle(
++                                      fontSize: 11,
++                                      fontWeight: FontWeight.w600,
++                                    ),
++                                  ),
++                                ],
++                              ),
++                              Text(
++                                x['title'],
++                                maxLines: 2,
++                                overflow: TextOverflow.ellipsis,
++                                style: const TextStyle(
++                                  fontSize: 13,
++                                  height: 1.2,
++                                  fontWeight: FontWeight.w600,
++                                ),
++                              ),
++                            ],
++                          ),
++                        );
++                      },
++                    );
++                  },
++                ),
++              ),
++            ),
++          ],
++        ),
++      ),
++    );
++  }
++}
+diff --git a/tool/check_shelves.dart b/tool/check_shelves.dart
+new file mode 100644
+index 0000000..f3bad8c
+--- /dev/null
++++ b/tool/check_shelves.dart
+@@ -0,0 +1,117 @@
++import 'dart:io';
++
++import '../lib/src/features/local_collection/data/remanga_shelves.dart';
++
++void expect(bool yes, String why) {
++  if (!yes) throw StateError(why);
++}
++
++Future<void> main() async {
++  final temp = await Directory.systemTemp.createTemp();
++  try {
++    int pages = 0, writes = 0, count = 2;
++    bool broken = false;
++    final store = ReShelfStore(File('${temp.path}/saved.json'), (
++      path,
++      query,
++      method,
++      body,
++    ) async {
++      if (path == '/api/v2/users/current/') return {'id': 7};
++      if (path == '/api/v2/users/7/user_bookmarks/')
++        return {
++          'results': [
++            {'id': 15, 'name': 'Читаю', 'count': count},
++            {'id': 16, 'name': 'Буду читать', 'count': 0},
++          ],
++        };
++      if (path == '/api/v2/users/7/bookmarks/') {
++        expect(method == 'GET' && query['type'] == '15', 'filter');
++        pages++;
++        final p = int.parse(query['page']!);
++        if (broken && p == 2) throw const SocketException('offline');
++        return {
++          'results': [
++            {
++              'title': {
++                'id': p,
++                'dir': '<17.06.2026>title-$p',
++                'cover': {'mid': '/media/a.webp'},
++                'type': {'name': 'Манхва'},
++                'issue_year': 2025,
++                'main_name': 'Название $p',
++              },
++              'read_progress': 50,
++              'read_progress_total': 56,
++            },
++          ],
++          'next': p < count ? p + 1 : null,
++        };
++      }
++      if (path == '/api/v2/titles/new/') return {'id': 51, 'dir': 'new'};
++      if (path == '/api/users/bookmarks/') {
++        writes++;
++        expect(
++          method == 'POST'
++              ? body!['type'] == 16 && [1, 51].contains(body['title'])
++              : method == 'DELETE' && body!['title'] == '1',
++          'write',
++        );
++        return {'success': true};
++      }
++      throw StateError(path);
++    });
++    final first = await store.sync(null, full: false);
++    await store.save(first);
++    final cache = (await store.load())!;
++    final item = cache['items'][0];
++    expect(
++      item['read'] == 50 &&
++          item['total'] == 56 &&
++          item['kind'] == 'Манхва' &&
++          item['cover'] == 'https://remanga.org/media/a.webp',
++      'metadata',
++    );
++    expect(
++      Uri(pathSegments: ['', 'manga', item['dir'] as String]).toString() ==
++          '/manga/%3C17.06.2026%3Etitle-1',
++      'source link',
++    );
++    await store.sync(cache, full: false);
++    expect(pages == 2 && writes == 0, 'cache must skip unchanged lists');
++    await store.recheck(cache, item);
++    expect(pages == 3, 'recheck one page');
++    count = 3;
++    expect(
++      (await store.sync(cache, full: false))['items'].length == 3,
++      'delta',
++    );
++    broken = true;
++    try {
++      await store.sync(cache, full: true);
++      throw StateError('failed request');
++    } on SocketException {}
++    expect((await store.load())!['items'].length == 2, 'old cache');
++    final moved = await store.move(cache, item, 16);
++    expect(
++      moved['items'].first['shelf'] == 16 && moved['items'].length == 2,
++      'move',
++    );
++    final removed = await store.move(moved, item, null);
++    expect(removed['items'].length == 1, 'delete');
++    final added = await store.move(removed, {
++      'dir': 'new',
++      'title': 'Example',
++    }, 16);
++    expect(added['items'].first['id'] == 51 && writes == 3, 'local bookmark');
++    expect(
++      sessionToken('x=y; auth%3Atoken=Bearer%20test%2B') == 'test+' &&
++          sessionToken('other=x') == null,
++      'login',
++    );
++    expect(image('https://remanga.org.invalid/abc') == null, 'cover safety');
++    print('ReManga shelf checks passed');
++  } finally {
++    await temp.delete(recursive: true);
++  }
++}

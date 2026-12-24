@@ -108,6 +108,7 @@ jobs:
         run: |
           tool/bootstrap
           dart tool/check_remanga.dart
+          dart tool/check_shelves.dart
       - name: Verify archives and prepare runtime
         working-directory: app
         run: ios/MihonRuntime/prepare.sh
