@@ -1,37 +1,80 @@
 diff --git a/lib/src/features/security/security_settings_screen.dart b/lib/src/features/security/security_settings_screen.dart
-index a85e838..a609ee8 100644
+index a85e838..74382b0 100644
 --- a/lib/src/features/security/security_settings_screen.dart
 +++ b/lib/src/features/security/security_settings_screen.dart
 @@ -32,8 +32,10 @@ class SettingsListPage extends StatelessWidget {
      required this.title,
      required this.children,
      this.actions,
-+    this.pinFirst=false,
++    this.pinEditor = false,
    });
  
-+  final bool pinFirst;
++  final bool pinEditor;
    final String title;
    final List<Widget> children;
    final List<Widget>? actions;
-@@ -50,7 +52,15 @@ class SettingsListPage extends StatelessWidget {
+@@ -50,15 +52,50 @@ class SettingsListPage extends StatelessWidget {
        builder: (context) => Center(
          child: ConstrainedBox(
            constraints: settingsPageConstraints(context),
 -          child: ListView(
-+          child: pinFirst && children.isNotEmpty ? LayoutBuilder(builder:(context,box){
-+            final safe=MediaQuery.paddingOf(context);
-+            final pin=box.maxHeight-safe.vertical>=610 && MediaQuery.textScalerOf(context).scale(14)<=18;
-+            if(!pin)return ListView(padding:EdgeInsets.only(top:safe.top+8,bottom:safe.bottom+16),children:children);
-+            return Column(children:[
-+              Padding(padding:EdgeInsets.only(top:safe.top+8),child:children.first),
-+              Expanded(child:ListView(padding:EdgeInsets.only(bottom:safe.bottom+16),children:children.skip(1).toList())),
-+            ]);
-+          }):ListView(
-             padding: EdgeInsets.fromLTRB(
-               0,
-               MediaQuery.paddingOf(context).top + 8,
+-            padding: EdgeInsets.fromLTRB(
+-              0,
+-              MediaQuery.paddingOf(context).top + 8,
+-              0,
+-              MediaQuery.paddingOf(context).bottom + 16,
+-            ),
+-            children: children,
+-          ),
++          child: pinEditor && children.isNotEmpty
++              ? LayoutBuilder(
++                  builder: (context, box) {
++                    final safe = MediaQuery.paddingOf(context);
++                    final pin =
++                        children.length >= 3 &&
++                        box.maxHeight - safe.vertical >= 650 &&
++                        MediaQuery.textScalerOf(context).scale(14) <= 18;
++                    if (!pin)
++                      return ListView(
++                        padding: EdgeInsets.only(
++                          top: safe.top + 8,
++                          bottom: safe.bottom + 16,
++                        ),
++                        children: children,
++                      );
++                    return Column(
++                      children: [
++                        Padding(
++                          padding: EdgeInsets.only(top: safe.top + 8),
++                          child: Column(
++                            mainAxisSize: MainAxisSize.min,
++                            children: children.take(3).toList(),
++                          ),
++                        ),
++                        Expanded(
++                          child: ListView(
++                            padding: EdgeInsets.only(bottom: safe.bottom + 16),
++                            children: children.skip(3).toList(),
++                          ),
++                        ),
++                      ],
++                    );
++                  },
++                )
++              : ListView(
++                  padding: EdgeInsets.fromLTRB(
++                    0,
++                    MediaQuery.paddingOf(context).top + 8,
++                    0,
++                    MediaQuery.paddingOf(context).bottom + 16,
++                  ),
++                  children: children,
++                ),
+         ),
+       ),
+     ),
 diff --git a/lib/src/features/settings/presentation/library/widgets/library_display/library_display_settings.dart b/lib/src/features/settings/presentation/library/widgets/library_display/library_display_settings.dart
-index 45acf60..7712719 100644
+index 45acf60..97e2c07 100644
 --- a/lib/src/features/settings/presentation/library/widgets/library_display/library_display_settings.dart
 +++ b/lib/src/features/settings/presentation/library/widgets/library_display/library_display_settings.dart
 @@ -24,6 +24,9 @@ import '../../../../../../widgets/manga_cover/providers/manga_cover_providers.da
@@ -150,7 +193,7 @@ index 45acf60..7712719 100644
 +        );
      return SettingsListPage(
        title: context.l10n.badges,
-+      pinFirst: true,
++      pinEditor: true,
        children: [
 +        BadgeEditor(
 +          palette: sync.colors,
@@ -1556,7 +1599,7 @@ index 60d3099..b957273 100644
 +  );
 +}
 diff --git a/test/src/features/settings/library_badges_page_test.dart b/test/src/features/settings/library_badges_page_test.dart
-index a18e23b..0eec0ab 100644
+index a18e23b..cbe23f1 100644
 --- a/test/src/features/settings/library_badges_page_test.dart
 +++ b/test/src/features/settings/library_badges_page_test.dart
 @@ -6,15 +6,12 @@ import 'package:kuchie/src/features/settings/widgets/settings_group_card/setting
@@ -1577,7 +1620,7 @@ index a18e23b..0eec0ab 100644
      tester,
    ) async {
      tester.view.physicalSize = const Size(400, 900);
-@@ -47,17 +44,89 @@ void main() {
+@@ -47,17 +44,92 @@ void main() {
      await tester.tap(find.text('Badges'));
      await tester.pumpAndSettle();
  
@@ -1609,6 +1652,7 @@ index a18e23b..0eec0ab 100644
 +      if (item.key == 'progress' || item.key == 'unread') {
 +        final tab = find.text(item.key == 'progress' ? 'Подписи' : 'Обложка');
 +        await tester.ensureVisible(tab);
++        await tester.pumpAndSettle();
 +        await tester.tap(tab);
 +        await tester.pumpAndSettle();
 +      }
@@ -1623,6 +1667,8 @@ index a18e23b..0eec0ab 100644
 +        wasOn ? findsNothing : findsOneWidget,
 +        reason: item.key,
 +      );
++      await tester.ensureVisible(toggle);
++      await tester.pumpAndSettle();
 +      await tester.tap(toggle);
 +      await tester.pumpAndSettle();
 +      expect(
