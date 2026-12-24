@@ -225,7 +225,7 @@ index 9b21ec4..9b9ec1a 100644
  
 diff --git a/lib/src/features/local_collection/data/remanga_shelves.dart b/lib/src/features/local_collection/data/remanga_shelves.dart
 new file mode 100644
-index 0000000..7a287ee
+index 0000000..461861c
 --- /dev/null
 +++ b/lib/src/features/local_collection/data/remanga_shelves.dart
 @@ -0,0 +1,313 @@
@@ -283,7 +283,7 @@ index 0000000..7a287ee
 +      Uri.https('api.remanga.org', path, query.isEmpty ? null : query),
 +    );
 +    req.followRedirects = false;
-+    req.headers.set('Authorization', 'Bearer $token');
++    if (token.isNotEmpty) req.headers.set('Authorization', 'Bearer $token');
 +    req.headers.set('x-client-name', 'web');
 +    req.headers.set('Referer', 'https://remanga.org/');
 +    req.headers.set('Accept', 'application/json');
@@ -501,7 +501,7 @@ index 0000000..7a287ee
 +    var id = number(item['id']);
 +    if (id == null) {
 +      final title = await get('titles/${item['dir']}');
-+      if (title['dir'] != item['dir'])
++      if (reKey(label(title['dir'])) != reKey(item['dir']))
 +        throw const FormatException('wrong title');
 +      id = number(title['id']);
 +      item = {...item, ...card(title, target ?? 0, 1)};
@@ -544,10 +544,10 @@ index 0000000..7a287ee
 +    dir.replaceFirst(RegExp(r'^<\d{2}\.\d{2}\.\d{4}>'), '');
 diff --git a/lib/src/features/local_collection/data/remanga_sync.dart b/lib/src/features/local_collection/data/remanga_sync.dart
 new file mode 100644
-index 0000000..3178353
+index 0000000..512dc1c
 --- /dev/null
 +++ b/lib/src/features/local_collection/data/remanga_sync.dart
-@@ -0,0 +1,426 @@
+@@ -0,0 +1,496 @@
 +// Mozilla Public License 2.0, https://mozilla.org/MPL/2.0/
 +import 'dart:async';
 +import 'dart:convert';
@@ -740,6 +740,7 @@ index 0000000..3178353
 +        cancel();
 +        snapshot = null;
 +        session = null;
++        pending.clear();
 +        error = null;
 +      }
 +    }
@@ -758,6 +759,74 @@ index 0000000..3178353
 +    if (total == 0 || counts[id] == (read, total)) return;
 +    counts[id] = (read, total);
 +    scheduleMicrotask(emit);
++  }
++
++  // Visible local books outside site shelves have no bookmark metadata.
++  // Read only public fields, at most two lookups at a time, once per day.
++  final publicInfo = <String, Json>{};
++  final pending = <String>{};
++  int activeLookups = 0;
++  void publicTitle(String dir) {
++    if (!ready ||
++        !showTranslation ||
++        busy ||
++        dead ||
++        publicInfo.containsKey(dir) ||
++        dir.isEmpty ||
++        dir.contains('/') ||
++        dir.contains('\\') ||
++        dir == '.' ||
++        dir == '..')
++      return;
++    if (pending.add(dir)) scheduleMicrotask(drain);
++  }
++
++  Future<void> drain() async {
++    if (dead ||
++        !showTranslation ||
++        busy ||
++        pending.isEmpty ||
++        activeLookups >= 2)
++      return;
++    final dir = pending.first;
++    pending.remove(dir);
++    if (publicInfo.containsKey(dir)) return;
++    publicInfo[dir] = {};
++    activeLookups++;
++    try {
++      final svc = await services();
++      final hash = sha256.convert(utf8.encode(dir));
++      final file = File(
++        '${svc.sources.cacheDirectory.path}/remanga/public/$hash.json',
++      );
++      if (await file.exists()) {
++        try {
++          final old = jsonDecode(await file.readAsString()) as Json;
++          publicInfo[dir] = old;
++          if (DateTime.now().difference(await file.lastModified()).inHours < 24)
++            return;
++        } catch (_) {}
++      }
++      if (dead || !showTranslation) return;
++      final data = await siteRequest(
++        '',
++        '/api/v2/titles/$dir/',
++        {},
++        'GET',
++        null,
++      ).timeout(const Duration(seconds: 15));
++      if (reKey(label(data['dir'])) != reKey(dir)) return;
++      final info = card(data, 0, 1);
++      publicInfo[dir] = info;
++      await file.parent.create(recursive: true);
++      await file.writeAsString(jsonEncode(info));
++    } catch (_) {
++      // Show unknown instead of reporting a false translation state.
++    } finally {
++      activeLookups--;
++      emit();
++      if (pending.isNotEmpty) scheduleMicrotask(drain);
++    }
 +  }
 +
 +  final checked = <String>{};
@@ -970,6 +1039,7 @@ index 0000000..3178353
 +      if (active()) {
 +        busy = false;
 +        emit();
++        if (pending.isNotEmpty) scheduleMicrotask(drain);
 +      }
 +    }
 +  }
@@ -1003,10 +1073,10 @@ index 791494e..6895ce9 100644
            listenable: preferences.updates,
 diff --git a/lib/src/features/local_collection/presentation/remanga_library.dart b/lib/src/features/local_collection/presentation/remanga_library.dart
 new file mode 100644
-index 0000000..5b7934e
+index 0000000..c724061
 --- /dev/null
 +++ b/lib/src/features/local_collection/presentation/remanga_library.dart
-@@ -0,0 +1,353 @@
+@@ -0,0 +1,357 @@
 +// Mozilla Public License 2.0, https://mozilla.org/MPL/2.0/
 +import 'package:flutter/material.dart';
 +import 'package:hooks_riverpod/hooks_riverpod.dart';
@@ -1247,14 +1317,18 @@ index 0000000..5b7934e
 +    if (book != null &&
 +        (row == null || row['total'] == null || row['read'] == null))
 +      sync.prefill(book);
++    final dir = reDir(book);
++    if (dir != null && row == null && sync.showTranslation)
++      sync.publicTitle(dir);
++    final metadata = row ?? sync.publicInfo[dir];
 +    final local = sync.counts[book?.id];
-+    final total = number(row?['total']) ?? local?.$2;
++    final total = number(metadata?['total']) ?? local?.$2;
 +    final read = number(row?['read']) ?? local?.$1;
 +    final name = sync.snapshot?.names[row?['shelf']];
-+    final translation = label(row?['translation']);
++    final translation = label(metadata?['translation']);
 +    final kind = [
-+      if (label(row?['kind']).isNotEmpty) row?['kind'],
-+      if (row?['year'] != null) row?['year'],
++      if (label(metadata?['kind']).isNotEmpty) metadata?['kind'],
++      if (metadata?['year'] != null) metadata?['year'],
 +    ].join(' ');
 +    final canEdit =
 +        book != null && reDir(book) != null && sync.snapshot != null;
@@ -1405,7 +1479,7 @@ index 7adaaf2..b62c236 100644
  }
  
 diff --git a/lib/src/widgets/manga_cover/widgets/manga_badges.dart b/lib/src/widgets/manga_cover/widgets/manga_badges.dart
-index 60d3099..ae6a80d 100644
+index 60d3099..85b95cd 100644
 --- a/lib/src/widgets/manga_cover/widgets/manga_badges.dart
 +++ b/lib/src/widgets/manga_cover/widgets/manga_badges.dart
 @@ -15,6 +15,8 @@ import '../../../features/library/presentation/library/controller/source_groups.
@@ -1417,55 +1491,91 @@ index 60d3099..ae6a80d 100644
  import '../../../utils/extensions/custom_extensions.dart';
  import '../../../utils/misc/language_flag.dart';
  import '../../../utils/motion/reduce_motion.dart';
-@@ -105,6 +107,10 @@ class MangaBadgesRow extends ConsumerWidget {
+@@ -105,6 +107,37 @@ class MangaBadgesRow extends ConsumerWidget {
        );
      }
  
-+    final localLibrary=ref.watch(localLibraryActiveProvider);
-+    final book=localLibrary?ref.watch(localLibraryIndexProvider.select((index)=>index.value?.series[manga.id])):null;
-+    final online=book==null?null:ref.watch(reSyncProvider.select((s)=>s.snapshot?.of(book)?['read']==null?s.counts[book.id]:null));
-+    final remaining=online==null?manga.user.unreadCount.getValueOnNullOrNegative():online.$2-online.$1;
++    final localLibrary = ref.watch(localLibraryActiveProvider);
++    final book = localLibrary
++        ? ref.watch(
++            localLibraryIndexProvider.select(
++              (index) => index.value?.series[manga.id],
++            ),
++          )
++        : null;
++    final online = book == null
++        ? null
++        : ref.watch(
++            reSyncProvider.select(
++              (s) => s.snapshot?.of(book)?['read'] == null
++                  ? s.counts[book.id]
++                  : null,
++            ),
++          );
++    final unknown =
++        book != null &&
++        book.chapters.isEmpty &&
++        online == null &&
++        ref.watch(
++          reSyncProvider.select(
++            (s) =>
++                s.snapshot?.of(book)?['read'] == null ||
++                s.snapshot?.of(book)?['total'] == null,
++          ),
++        );
++    final remaining = online == null
++        ? manga.user.unreadCount.getValueOnNullOrNegative()
++        : online.$2 - online.$1;
      final layout = ref.watch(libraryBadgeLayoutProvider);
      final unreadMode =
          ref.watch(unreadBadgeStyleProvider) ?? UnreadBadgeMode.count;
-@@ -135,23 +141,23 @@ class MangaBadgesRow extends ConsumerWidget {
+@@ -135,23 +168,25 @@ class MangaBadgesRow extends ConsumerWidget {
      _Segment? segmentFor(LibraryBadge badge) {
        switch (badge) {
          case LibraryBadge.sources:
 -          return sources == null
 -              ? null
 -              : _sourcesSegment(sources, scheme, height);
-+          if(!ref.watch(sourcesBadgeProvider).ifNull())return null;
-+          if(sources==null&&!localLibrary)return null;
-+          return _sourcesSegment(sources??1, scheme, height);
++          if (!ref.watch(sourcesBadgeProvider).ifNull()) return null;
++          if (sources == null && !localLibrary) return null;
++          return _sourcesSegment(sources ?? 1, scheme, height);
          case LibraryBadge.unread:
            if (!unreadMode.isVisible ||
 -              !manga.user.unreadCount.isGreaterThan(0)) {
-+              ((!localLibrary||unreadMode==UnreadBadgeMode.dot)&&remaining<=0)) {
++              ((!localLibrary || unreadMode == UnreadBadgeMode.dot) &&
++                  remaining <= 0)) {
              return null;
            }
            return unreadMode == UnreadBadgeMode.dot
                ? _plainSegment(scheme.primary, height)
                : _textSegment(
 -                  '${manga.user.unreadCount.getValueOnNullOrNegative()}',
-+                  '${remaining<0?0:remaining}',
++                  unknown ? '–' : '${remaining < 0 ? 0 : remaining}',
                    scheme.primary,
                    scheme.onPrimary,
                  );
          case LibraryBadge.downloaded:
 -          if (!downloadedBadge || !manga.user.downloadCount.isGreaterThan(0)) {
-+          if (!downloadedBadge || (!localLibrary&&!manga.user.downloadCount.isGreaterThan(0))) {
++          if (!downloadedBadge ||
++              (!localLibrary && !manga.user.downloadCount.isGreaterThan(0))) {
              return null;
            }
            return _textSegment(
-@@ -243,16 +249,19 @@ class MangaBadgesRow extends ConsumerWidget {
+@@ -243,16 +278,26 @@ class MangaBadgesRow extends ConsumerWidget {
                ],
              );
            }
 -          // Cap each cluster at half the cover width so clipping handles narrow cells.
-+          if(left.isEmpty||right.isEmpty){
-+            return Align(alignment:left.isNotEmpty?Alignment.topLeft:Alignment.topRight,
-+                child:FittedBox(fit:BoxFit.scaleDown,child:left.isNotEmpty?leftStrip:rightStrip));
++          if (left.isEmpty || right.isEmpty) {
++            return Align(
++              alignment: left.isNotEmpty
++                  ? Alignment.topLeft
++                  : Alignment.topRight,
++              child: FittedBox(
++                fit: BoxFit.scaleDown,
++                child: left.isNotEmpty ? leftStrip : rightStrip,
++              ),
++            );
 +          }
            return Row(
              mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -1473,14 +1583,114 @@ index 60d3099..ae6a80d 100644
              children: [
                Flexible(
 -                child: left.isEmpty ? const SizedBox.shrink() : leftStrip,
-+                child: FittedBox(fit:BoxFit.scaleDown,child:leftStrip),
++                child: FittedBox(fit: BoxFit.scaleDown, child: leftStrip),
                ),
                Flexible(
 -                child: right.isEmpty ? const SizedBox.shrink() : rightStrip,
-+                child: FittedBox(fit:BoxFit.scaleDown,child:rightStrip),
++                child: FittedBox(fit: BoxFit.scaleDown, child: rightStrip),
                ),
              ],
            );
+@@ -576,7 +621,7 @@ class MangaBadge extends StatelessWidget {
+ /// The cover's badges with sample numbers, so badge settings show exactly
+ /// what library covers carry: counts top-left, the on-device check
+ /// top-right.
+-class MangaBadgePreview extends StatelessWidget {
++class MangaBadgePreview extends ConsumerWidget {
+   const MangaBadgePreview({
+     super.key,
+     required this.unread,
+@@ -593,42 +638,60 @@ class MangaBadgePreview extends StatelessWidget {
+   final bool unreadAsDot;
+ 
+   @override
+-  Widget build(BuildContext context) {
++  Widget build(BuildContext context, WidgetRef ref) {
+     final scheme = context.theme.colorScheme;
+     final height = _stripHeight(context);
+-    final counts = <_Segment>[
+-      if (sources) _sourcesSegment(2, scheme, height),
++    final samples = <LibraryBadge, _Segment>{
++      if (sources) LibraryBadge.sources: _sourcesSegment(2, scheme, height),
+       if (unread)
+-        unreadAsDot
++        LibraryBadge.unread: unreadAsDot
+             ? _plainSegment(scheme.primary, height)
+             : _textSegment('3', scheme.primary, scheme.onPrimary),
+-      if (downloaded) _textSegment('5', scheme.tertiary, scheme.onTertiary),
+-    ];
+-    return ExcludeSemantics(
+-      child: AnimatedSize(
+-        duration: context.reduceMotion
+-            ? Duration.zero
+-            : const Duration(milliseconds: 160),
+-        child: Row(
+-          mainAxisSize: MainAxisSize.min,
+-          textDirection: _kPhysical,
+-          children: [
+-            if (counts.isEmpty && !onDevice) SizedBox(height: height),
+-            if (counts.isNotEmpty)
+-              _BadgeStrip(
+-                segments: counts,
+-                side: BadgeSide.left,
+-                height: height,
+-              ),
+-            if (counts.isNotEmpty && onDevice) const SizedBox(width: 6),
+-            if (onDevice)
+-              _BadgeStrip(
+-                segments: [_onDeviceSegment(scheme, height)],
+-                side: BadgeSide.right,
+-                height: height,
+-              ),
+-          ],
++      if (downloaded)
++        LibraryBadge.downloaded: _textSegment(
++          '5',
++          scheme.tertiary,
++          scheme.onTertiary,
+         ),
++      if (onDevice) LibraryBadge.onDevice: _onDeviceSegment(scheme, height),
++    };
++    final layout = ref.watch(libraryBadgeLayoutProvider);
++    Widget strip(BadgeSide side) => _BadgeStrip(
++      segments: [
++        for (final entry in layout)
++          if (entry.side == side && samples.containsKey(entry.badge))
++            samples[entry.badge]!,
++      ],
++      side: side,
++      height: height,
++    );
++    return ExcludeSemantics(
++      child: LayoutBuilder(
++        builder: (context, box) {
++          final left = strip(BadgeSide.left);
++          final right = strip(BadgeSide.right);
++          if (!box.hasBoundedWidth)
++            return Row(
++              mainAxisSize: MainAxisSize.min,
++              textDirection: _kPhysical,
++              children: [left, right],
++            );
++          return SizedBox(
++            height: height,
++            child: Row(
++              mainAxisAlignment: MainAxisAlignment.spaceBetween,
++              textDirection: _kPhysical,
++              children: [
++                Flexible(
++                  child: FittedBox(fit: BoxFit.scaleDown, child: left),
++                ),
++                Flexible(
++                  child: FittedBox(fit: BoxFit.scaleDown, child: right),
++                ),
++              ],
++            ),
++          );
++        },
+       ),
+     );
+   }
 diff --git a/tool/check_shelves.dart b/tool/check_shelves.dart
 new file mode 100644
 index 0000000..587a6f1
