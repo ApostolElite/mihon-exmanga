@@ -1128,10 +1128,10 @@ index 791494e..815e0f1 100644
            listenable: preferences.updates,
 diff --git a/lib/src/features/local_collection/presentation/remanga_library.dart b/lib/src/features/local_collection/presentation/remanga_library.dart
 new file mode 100644
-index 0000000..261e591
+index 0000000..7487896
 --- /dev/null
 +++ b/lib/src/features/local_collection/presentation/remanga_library.dart
-@@ -0,0 +1,358 @@
+@@ -0,0 +1,371 @@
 +// Mozilla Public License 2.0, https://mozilla.org/MPL/2.0/
 +import 'package:material_ui/material_ui.dart';
 +import 'package:hooks_riverpod/hooks_riverpod.dart';
@@ -1357,18 +1357,28 @@ index 0000000..261e591
 +    required this.title,
 +    required this.open,
 +    required this.height,
++    this.preview = false,
 +  });
 +  final int id;
 +  final String title;
 +  final VoidCallback open;
 +  final double height;
++  final bool preview;
 +
 +  @override
 +  Widget build(BuildContext context, WidgetRef ref) {
 +    final sync = ref.watch(reSyncProvider);
-+    final index = ref.watch(localLibraryIndexProvider).value;
++    final index = preview ? null : ref.watch(localLibraryIndexProvider).value;
 +    final book = index?.series[id];
-+    final row = sync.snapshot?.of(book);
++    final row = preview
++        ? const <String, dynamic>{
++            'kind': 'Манхва',
++            'year': 2021,
++            'read': 53,
++            'total': 56,
++            'translation': 'Продолжается',
++          }
++        : sync.snapshot?.of(book);
 +    if (book != null &&
 +        (row == null || row['total'] == null || row['read'] == null))
 +      sync.prefill(book);
@@ -1379,7 +1389,7 @@ index 0000000..261e591
 +    final local = sync.counts[book?.id];
 +    final total = number(metadata?['total']) ?? local?.$2;
 +    final read = number(row?['read']) ?? local?.$1;
-+    final name = sync.snapshot?.names[row?['shelf']];
++    final name = preview ? 'Читаю' : sync.snapshot?.names[row?['shelf']];
 +    final translation = label(metadata?['translation']);
 +    final kind = [
 +      if (label(metadata?['kind']).isNotEmpty) metadata?['kind'],
@@ -1412,7 +1422,7 @@ index 0000000..261e591
 +                    style: small,
 +                  ),
 +                ),
-+                if (sync.showTranslation && reDir(book) != null)
++                if (sync.showTranslation && (preview || reDir(book) != null))
 +                  GestureDetector(
 +                    onTap: () {
 +                      final messenger = ScaffoldMessenger.of(context);
@@ -1436,6 +1446,7 @@ index 0000000..261e591
 +                        ),
 +                        child: Icon(
 +                          Icons.circle,
++                          key: const ValueKey("translation-dot"),
 +                          size: 10,
 +                          color: translationColor(translation),
 +                        ),
@@ -1455,10 +1466,12 @@ index 0000000..261e591
 +                  ),
 +              ],
 +            ),
-+            if (sync.showShelf && canEdit)
++            if (sync.showShelf && (preview || canEdit))
 +              GestureDetector(
 +                behavior: HitTestBehavior.opaque,
-+                onTap: () => changeReShelf(context, sync, book, row),
++                onTap: canEdit
++                    ? () => changeReShelf(context, sync, book, row)
++                    : null,
 +                child: Padding(
 +                  padding: const EdgeInsets.symmetric(vertical: 2),
 +                  child: Text(
@@ -1490,23 +1503,53 @@ index 0000000..261e591
 +    );
 +  }
 +}
+diff --git a/lib/src/features/security/security_settings_screen.dart b/lib/src/features/security/security_settings_screen.dart
+index a85e838..a609ee8 100644
+--- a/lib/src/features/security/security_settings_screen.dart
++++ b/lib/src/features/security/security_settings_screen.dart
+@@ -32,8 +32,10 @@ class SettingsListPage extends StatelessWidget {
+     required this.title,
+     required this.children,
+     this.actions,
++    this.pinFirst=false,
+   });
+ 
++  final bool pinFirst;
+   final String title;
+   final List<Widget> children;
+   final List<Widget>? actions;
+@@ -50,7 +52,15 @@ class SettingsListPage extends StatelessWidget {
+       builder: (context) => Center(
+         child: ConstrainedBox(
+           constraints: settingsPageConstraints(context),
+-          child: ListView(
++          child: pinFirst && children.isNotEmpty ? LayoutBuilder(builder:(context,box){
++            final safe=MediaQuery.paddingOf(context);
++            final pin=box.maxHeight-safe.vertical>=610 && MediaQuery.textScalerOf(context).scale(14)<=18;
++            if(!pin)return ListView(padding:EdgeInsets.only(top:safe.top+8,bottom:safe.bottom+16),children:children);
++            return Column(children:[
++              Padding(padding:EdgeInsets.only(top:safe.top+8),child:children.first),
++              Expanded(child:ListView(padding:EdgeInsets.only(bottom:safe.bottom+16),children:children.skip(1).toList())),
++            ]);
++          }):ListView(
+             padding: EdgeInsets.fromLTRB(
+               0,
+               MediaQuery.paddingOf(context).top + 8,
 diff --git a/lib/src/features/settings/presentation/library/widgets/library_display/library_display_settings.dart b/lib/src/features/settings/presentation/library/widgets/library_display/library_display_settings.dart
-index 45acf60..e717252 100644
+index 45acf60..30dbdf9 100644
 --- a/lib/src/features/settings/presentation/library/widgets/library_display/library_display_settings.dart
 +++ b/lib/src/features/settings/presentation/library/widgets/library_display/library_display_settings.dart
-@@ -24,6 +24,11 @@ import '../../../../../../widgets/manga_cover/providers/manga_cover_providers.da
+@@ -24,6 +24,9 @@ import '../../../../../../widgets/manga_cover/providers/manga_cover_providers.da
  import '../../../../../../widgets/manga_cover/widgets/manga_badges.dart';
  import '../../../../../library/presentation/library/controller/library_controller.dart';
  import '../../../../../local_collection/presentation/local_ui.dart';
 +import '../../../../../local_collection/presentation/remanga_library.dart';
 +import '../../../../../local_collection/data/remanga_sync.dart';
 +import '../../../../../../widgets/manga_cover/widgets/badge_editor.dart';
-+import '../../../../../library/presentation/library/widgets/library_manga_badges.dart'
-+    show BadgeLayoutList;
  import '../../../../../security/security_settings_screen.dart';
  import '../../../../search/settings_search_registry.dart';
  import '../../../../widgets/settings_group_card/settings_group_card.dart';
-@@ -492,11 +497,6 @@ class _BadgesSheet extends ConsumerWidget {
+@@ -492,11 +495,6 @@ class _BadgesSheet extends ConsumerWidget {
    }
  }
  
@@ -1518,7 +1561,7 @@ index 45acf60..e717252 100644
  class _BadgesPage extends ConsumerWidget {
    const _BadgesPage();
  
-@@ -509,64 +509,51 @@ class _BadgesPage extends ConsumerWidget {
+@@ -509,105 +507,120 @@ class _BadgesPage extends ConsumerWidget {
      final onDeviceShown = ref.watch(onDeviceBadgeMeaningfulProvider);
      final onDevice = onDeviceShown && ref.watch(onDeviceBadgeProvider).ifNull();
      final sources = ref.watch(sourcesBadgeProvider).ifNull();
@@ -1535,6 +1578,7 @@ index 45acf60..e717252 100644
 +    };
      return SettingsListPage(
        title: context.l10n.badges,
++      pinFirst: true,
        children: [
 -        Padding(
 -          padding: EdgeInsets.fromLTRB(16, 8, 16, 0).onDesktopPageLine(context),
@@ -1587,6 +1631,36 @@ index 45acf60..e717252 100644
 -              ),
 -            ),
 +        BadgeEditor(
++          caption: ReCaption(
++            id: 0,
++            title: 'Невероятное обучение',
++            open: () {},
++            preview: true,
++            height:
++                MediaQuery.textScalerOf(context).scale(13) *
++                    (sync.showShelf ? 4.7 : 3.6) +
++                10.0,
+           ),
++          reorder: (id) {
++            final ids = layout.map((entry) => entry.badge.id).toList();
++            final side = layout
++                .firstWhere((entry) => entry.badge.id == id)
++                .side;
++            final group = [
++              for (final entry in layout)
++                if (entry.side == side &&
++                    samples.containsKey(entry.badge.id) &&
++                    sync.bottomBadges.contains(entry.badge.id) ==
++                        sync.bottomBadges.contains(id))
++                  entry.badge.id,
++            ];
++            if (group.length < 2) return;
++            final next = group[(group.indexOf(id) + 1) % group.length];
++            final a = ids.indexOf(id), b = ids.indexOf(next);
++            ids[a] = next;
++            ids[b] = id;
++            ref.read(badgeOrderProvider.notifier).update(ids);
++          },
 +          samples: samples,
 +          positions: {
 +            for (final p in layout)
@@ -1608,21 +1682,80 @@ index 45acf60..e717252 100644
 +            ref.read(badgeRightSideProvider.notifier).update(right.toList());
 +            sync.setBottom(id, corner >= 2);
 +          },
-+        ),
-+        const SizedBox(height: 12),
-+        const ReOptions(),
-+        const Padding(
-+          padding: EdgeInsets.all(14),
-+          child: Text(
-+            'Перетаскивайте строки за ручку. Стрелка меняет сторону на обложке.',
-           ),
          ),
 -        const SizedBox(height: 26),
-+        const BadgeLayoutList(),
 +        const SizedBox(height: 12),
++        SettingsGroupHeading(label: 'На обложке'),
          SettingsGroupCard(
            children: [
              CompactSwitchListTile(
++              key: const ValueKey('toggle-unread'),
+               title: Text(context.l10n.unread),
+-              subtitle: Text(context.l10n.badgeUnreadSubtitle),
+               value: unreadMode.isVisible,
+               onChanged: (on) => ref
+                   .read(unreadBadgeStyleProvider.notifier)
+-                  .update(
+-                    on
+-                        ? (unreadMode.isVisible
+-                              ? unreadMode
+-                              : UnreadBadgeMode.count)
+-                        : UnreadBadgeMode.hidden,
+-                  ),
++                  .update(on ? UnreadBadgeMode.count : UnreadBadgeMode.hidden),
+             ),
+             CompactSwitchListTile(
++              key: const ValueKey('toggle-downloaded'),
+               title: Text(context.l10n.downloaded),
+-              subtitle: Text(context.l10n.badgeDownloadedSubtitle),
+               value: downloaded,
+               onChanged: ref.read(downloadedBadgeProvider.notifier).update,
+             ),
++            CompactSwitchListTile(
++              key: const ValueKey('toggle-sources'),
++              title: const Text('Количество источников'),
++              value: sources,
++              onChanged: ref.read(sourcesBadgeProvider.notifier).update,
++            ),
+             if (onDeviceShown)
+               CompactSwitchListTile(
+                 title: Text(context.l10n.onDevice),
+-                subtitle: Text(context.l10n.badgeOnDeviceSubtitle),
+                 value: onDevice,
+                 onChanged: ref.read(onDeviceBadgeProvider.notifier).update,
+               ),
+-            CompactSwitchListTile(
+-              title: Text(LibraryBadge.sources.toLocale(context)),
+-              subtitle: Text(
+-                localText(
+-                  context,
+-                  'How many sources a combined series has',
+-                  'Berapa source yang digabung dalam satu seri',
+-                ),
++          ],
++        ),
++        SettingsGroupHeading(label: 'Под обложкой'),
++        SettingsGroupCard(
++          children: [
++            for (final entry in {
++              'progress': ('Прочитано / всего', sync.showProgress),
++              'translation': ('Статус перевода', sync.showTranslation),
++              'shelf': ('Раздел закладок', sync.showShelf),
++            }.entries)
++              CompactSwitchListTile(
++                key: ValueKey('toggle-${entry.key}'),
++                title: Text(entry.value.$1),
++                value: entry.value.$2,
++                onChanged: sync.ready
++                    ? (value) => sync.setOption(entry.key, value)
++                    : null,
+               ),
+-              value: sources,
+-              onChanged: ref.read(sourcesBadgeProvider.notifier).update,
+-            ),
+           ],
+         ),
+       ],
 diff --git a/lib/src/widgets/app_error_app.dart b/lib/src/widgets/app_error_app.dart
 index dee17ec..91eaf45 100644
 --- a/lib/src/widgets/app_error_app.dart
@@ -1963,261 +2096,282 @@ index 6e8327e..2592674 100644
                top: 4,
 diff --git a/lib/src/widgets/manga_cover/widgets/badge_editor.dart b/lib/src/widgets/manga_cover/widgets/badge_editor.dart
 new file mode 100644
-index 0000000..e8cfe75
+index 0000000..69c8c47
 --- /dev/null
 +++ b/lib/src/widgets/manga_cover/widgets/badge_editor.dart
-@@ -0,0 +1,249 @@
+@@ -0,0 +1,270 @@
 +// Mozilla Public License 2.0, https://mozilla.org/MPL/2.0/
 +import 'package:flutter/gestures.dart' show EagerGestureRecognizer;
 +import 'package:material_ui/material_ui.dart';
 +
-+/// Corners in physical order: upper left, upper right, lower left, lower right.
++import 'manga_badges.dart';
++
 +class BadgeEditor extends StatefulWidget {
 +  const BadgeEditor({
 +    super.key,
 +    required this.positions,
 +    required this.move,
 +    required this.samples,
++    this.caption,
++    this.reorder,
 +  });
 +  final Map<String, int> positions;
 +  final Map<String, String> samples;
 +  final void Function(String, int) move;
++  final Widget? caption;
++  final ValueChanged<String>? reorder;
 +  @override
 +  State<BadgeEditor> createState() => _BadgeEditorState();
 +}
 +
 +class _BadgeEditorState extends State<BadgeEditor> {
 +  final surface = GlobalKey();
++  int? pointer;
 +  String? selected;
-+  Offset? drag;
-+  int? hover;
-+  static const names = [
++  Offset? drag, origin;
++  int? target;
++  static const corners = [
++    Alignment.topLeft,
++    Alignment.topRight,
++    Alignment.bottomLeft,
++    Alignment.bottomRight,
++  ];
++  static const labels = [
 +    'Сверху слева',
 +    'Сверху справа',
 +    'Снизу слева',
 +    'Снизу справа',
 +  ];
-+  void update(Offset global) {
++  String name(String id) => switch (id) {
++    'sources' => 'Источники',
++    'unread' => 'Не прочитано',
++    'downloaded' => 'Загружено',
++    _ => 'На устройстве',
++  };
++  void move(PointerEvent e) {
++    if (pointer != e.pointer || origin == null) return;
 +    final box = surface.currentContext?.findRenderObject();
 +    if (box is! RenderBox || !box.hasSize) return;
-+    final p = box.globalToLocal(global);
++    if (drag == null && (e.position - origin!).distance < 5) return;
++    final point = box.globalToLocal(e.position);
 +    setState(() {
-+      drag = p;
-+      hover = box.size.contains(p)
-+          ? (p.dy >= box.size.height / 2 ? 2 : 0) +
-+                (p.dx >= box.size.width / 2 ? 1 : 0)
++      drag = point;
++      target = (Offset.zero & box.size).inflate(20).contains(point)
++          ? (point.dy >= box.size.height / 2 ? 2 : 0) +
++                (point.dx >= box.size.width / 2 ? 1 : 0)
 +          : null;
 +    });
 +  }
 +
-+  void finish(bool accept) {
-+    final corner = hover;
-+    final id = selected;
++  void finish(PointerEvent e, bool accept) {
++    if (e.pointer != pointer) return;
++    if (accept) move(e);
++    final corner = target, id = selected;
 +    setState(() {
-+      hover = null;
++      pointer = null;
 +      drag = null;
++      target = null;
++      origin = null;
 +    });
-+    if (accept && id != null && corner != null) widget.move(id, corner);
++    if (accept &&
++        corner != null &&
++        id != null &&
++        widget.positions.containsKey(id))
++      widget.move(id, corner);
 +  }
 +
++  Widget handle(String id) => Expanded(
++    flex: id == 'sources' ? 16 : 10,
++    child: Semantics(
++      label: name(id),
++      button: true,
++      onTap: () => setState(() => selected = id),
++      child: RawGestureDetector(
++        gestures: {
++          EagerGestureRecognizer:
++              GestureRecognizerFactoryWithHandlers<EagerGestureRecognizer>(
++                () => EagerGestureRecognizer(),
++                (_) {},
++              ),
++        },
++        child: Listener(
++          key: ValueKey('move-$id'),
++          behavior: HitTestBehavior.opaque,
++          onPointerDown: (e) {
++            if (pointer != null) return;
++            setState(() {
++              pointer = e.pointer;
++              selected = id;
++              origin = e.position;
++            });
++          },
++          onPointerMove: move,
++          onPointerCancel: (e) => finish(e, false),
++          onPointerUp: (e) => finish(e, true),
++          child: const SizedBox.expand(),
++        ),
++      ),
++    ),
++  );
 +  @override
 +  Widget build(BuildContext context) {
 +    final colors = Theme.of(context).colorScheme;
 +    final active = widget.positions.containsKey(selected)
 +        ? selected
 +        : widget.positions.keys.firstOrNull;
-+    if (active == null)
-+      return const Padding(
-+        padding: EdgeInsets.all(14),
-+        child: Text('Включите счётчик ниже, чтобы выбрать его положение.'),
-+      );
-+    Widget sample(String id) {
-+      final color = switch (id) {
-+        'unread' => colors.primary,
-+        'downloaded' => colors.tertiary,
-+        _ => colors.secondary,
-+      };
-+      return Container(
-+        alignment: Alignment.center,
-+        width: 42,
-+        height: 34,
-+        decoration: BoxDecoration(
-+          color: color,
-+          borderRadius: BorderRadius.circular(9),
-+          border: id == active
-+              ? Border.all(color: colors.onSurface, width: 2)
-+              : null,
-+        ),
-+        child: FittedBox(
-+          child: Text(
-+            widget.samples[id] ?? '•',
-+            style: TextStyle(
-+              color: switch (id) {
-+                'unread' => colors.onPrimary,
-+                'downloaded' => colors.onTertiary,
-+                _ => colors.onSecondary,
-+              },
-+              fontWeight: FontWeight.bold,
-+            ),
++    final dot = widget.samples['unread'] == '●';
++    List<String> group(int i) => [
++      for (final e in widget.positions.entries)
++        if (e.value == i) e.key,
++    ];
++    Widget strip(int i) {
++      final ids = group(i);
++      if (ids.isEmpty) return const SizedBox.shrink();
++      final both = group(i ^ 1).isNotEmpty;
++      return Positioned(
++        top: i < 2 ? 0 : null,
++        bottom: i >= 2 ? 0 : null,
++        left: i.isEven ? 6 : null,
++        right: i.isOdd ? 6 : null,
++        child: ConstrainedBox(
++          constraints: BoxConstraints(maxWidth: both ? 77 : 156),
++          child: Stack(
++            children: [
++              SizedBox(
++                height: 44,
++                child: FittedBox(
++                  fit: BoxFit.scaleDown,
++                  child: EditorStrip(ids, right: i.isOdd, dot: dot),
++                ),
++              ),
++              Positioned.fill(
++                child: Row(
++                  textDirection: TextDirection.ltr,
++                  children: [for (final id in ids) handle(id)],
++                ),
++              ),
++            ],
 +          ),
 +        ),
 +      );
 +    }
 +
-+    Widget quadrant(int i) => Expanded(
-+      child: Container(
-+        alignment: [
-+          Alignment.topLeft,
-+          Alignment.topRight,
-+          Alignment.bottomLeft,
-+          Alignment.bottomRight,
-+        ][i],
-+        decoration: BoxDecoration(
-+          color: hover == i ? colors.primary.withValues(alpha: .28) : null,
-+          borderRadius: BorderRadius.circular(12),
-+        ),
-+        child: Wrap(
-+          alignment: i.isOdd ? WrapAlignment.end : WrapAlignment.start,
-+          children: [
-+            for (final e in widget.positions.entries)
-+              if (e.value == i)
-+                Semantics(
-+                  label: badgeName(e.key),
-+                  selected: e.key == active,
-+                  button: true,
-+                  child: RawGestureDetector(
-+                    gestures: {
-+                      EagerGestureRecognizer:
-+                          GestureRecognizerFactoryWithHandlers<
-+                            EagerGestureRecognizer
-+                          >(() => EagerGestureRecognizer(), (_) {}),
-+                    },
-+                    child: Listener(
-+                      key: ValueKey('move-${e.key}'),
-+                      behavior: HitTestBehavior.opaque,
-+                      onPointerDown: (event) {
-+                        selected = e.key;
-+                        update(event.position);
-+                      },
-+                      onPointerMove: (event) => update(event.position),
-+                      onPointerUp: (event) {
-+                        update(event.position);
-+                        finish(true);
-+                      },
-+                      onPointerCancel: (_) => finish(false),
-+                      child: SizedBox(
-+                        width: 46,
-+                        height: 46,
-+                        child: Center(
-+                          child: Opacity(
-+                            opacity: drag != null && active == e.key
-+                                ? 0.25
-+                                : 1.0,
-+                            child: sample(e.key),
++    return Container(
++      margin: const EdgeInsets.symmetric(horizontal: 16),
++      padding: const EdgeInsets.fromLTRB(12, 14, 12, 8),
++      decoration: BoxDecoration(
++        color: Theme.of(context).cardTheme.color ?? colors.surfaceContainer,
++        borderRadius: BorderRadius.circular(26),
++      ),
++      child: Column(
++        children: [
++          Container(
++            width: 170,
++            height: 230,
++            clipBehavior: Clip.antiAlias,
++            decoration: BoxDecoration(
++              color: colors.primaryContainer,
++              borderRadius: BorderRadius.circular(12),
++            ),
++            child: Stack(
++              key: surface,
++              fit: StackFit.expand,
++              children: [
++                if (target case final i?)
++                  Align(
++                    alignment: corners[i],
++                    child: FractionallySizedBox(
++                      widthFactor: .5,
++                      heightFactor: .5,
++                      child: ColoredBox(
++                        color: colors.primary.withValues(alpha: .24),
++                      ),
++                    ),
++                  ),
++                for (int i = 0; i < 4; i++) strip(i),
++                if (drag case final p?)
++                  if (active != null)
++                    Positioned(
++                      left: (p.dx - 12).clamp(0, 130).toDouble(),
++                      top: (p.dy - 24).clamp(0, 202).toDouble(),
++                      child: IgnorePointer(
++                        child: EditorStrip([active], right: false, dot: dot),
++                      ),
++                    ),
++              ],
++            ),
++          ),
++          if (widget.caption != null)
++            SizedBox(width: 170, child: widget.caption),
++          const Divider(),
++          if (active != null) ...[
++            Row(
++              children: [
++                Expanded(
++                  child: Text(
++                    name(active),
++                    style: Theme.of(context).textTheme.labelLarge,
++                    maxLines: 2,
++                    overflow: TextOverflow.ellipsis,
++                  ),
++                ),
++                for (int i = 0; i < 4; i++)
++                  Tooltip(
++                    message: labels[i],
++                    child: Semantics(
++                      button: true,
++                      selected: widget.positions[active] == i,
++                      child: GestureDetector(
++                        key: ValueKey('corner-$i'),
++                        behavior: HitTestBehavior.opaque,
++                        onTap: () => widget.move(active, i),
++                        child: SizedBox.square(
++                          dimension: 40,
++                          child: Center(
++                            child: Container(
++                              width: 30,
++                              height: 30,
++                              alignment: corners[i],
++                              padding: const EdgeInsets.all(5),
++                              decoration: BoxDecoration(
++                                color: widget.positions[active] == i
++                                    ? colors.primary
++                                    : colors.surfaceContainerHighest,
++                                borderRadius: BorderRadius.circular(9),
++                              ),
++                              child: Container(
++                                width: 10,
++                                height: 7,
++                                decoration: BoxDecoration(
++                                  color: widget.positions[active] == i
++                                      ? colors.onPrimary
++                                      : colors.onSurfaceVariant,
++                                  borderRadius: BorderRadius.circular(2),
++                                ),
++                              ),
++                            ),
 +                          ),
 +                        ),
 +                      ),
 +                    ),
 +                  ),
-+                ),
-+          ],
-+        ),
++              ],
++            ),
++            if (widget.reorder != null &&
++                group(widget.positions[active]!).length > 1)
++              TextButton(
++                onPressed: () => widget.reorder!(active),
++                child: const Text('Сдвинуть в группе'),
++              ),
++          ] else
++            const Text('Счётчики выключены'),
++        ],
 +      ),
 +    );
-+    return Column(
-+      children: [
-+        const Padding(
-+          padding: EdgeInsets.all(12),
-+          child: Text(
-+            'Перетащите значок в угол обложки или выберите его и нажмите на нужный угол.',
-+            textAlign: TextAlign.center,
-+          ),
-+        ),
-+        Container(
-+          width: 240,
-+          height: 288,
-+          clipBehavior: Clip.antiAlias,
-+          decoration: BoxDecoration(
-+            borderRadius: BorderRadius.circular(18),
-+            gradient: LinearGradient(
-+              begin: Alignment.topLeft,
-+              end: Alignment.bottomRight,
-+              colors: [colors.primaryContainer, colors.surfaceContainerHighest],
-+            ),
-+          ),
-+          child: Stack(
-+            key: surface,
-+            fit: StackFit.expand,
-+            children: [
-+              Center(
-+                child: Icon(
-+                  Icons.menu_book_rounded,
-+                  size: 64,
-+                  color: colors.onSurface.withValues(alpha: .16),
-+                ),
-+              ),
-+              Column(
-+                children: [
-+                  for (final i in [0, 2])
-+                    Expanded(
-+                      child: Row(
-+                        textDirection: TextDirection.ltr,
-+                        children: [quadrant(i), quadrant(i + 1)],
-+                      ),
-+                    ),
-+                ],
-+              ),
-+              if (drag case final p?)
-+                Positioned(
-+                  left: p.dx - 21,
-+                  top: p.dy - 17,
-+                  child: IgnorePointer(child: sample(active)),
-+                ),
-+            ],
-+          ),
-+        ),
-+        Padding(
-+          padding: const EdgeInsets.only(top: 10, bottom: 6),
-+          child: Text(
-+            badgeName(active),
-+            style: Theme.of(context).textTheme.titleMedium,
-+          ),
-+        ),
-+        for (final i in [0, 2])
-+          Row(
-+            textDirection: TextDirection.ltr,
-+            children: [
-+              for (final j in [i, i + 1])
-+                Expanded(
-+                  child: Padding(
-+                    padding: const EdgeInsets.all(3),
-+                    child: widget.positions[active] == j
-+                        ? FilledButton(
-+                            onPressed: () => widget.move(active, j),
-+                            child: Text(names[j], textAlign: TextAlign.center),
-+                          )
-+                        : OutlinedButton(
-+                            onPressed: () => widget.move(active, j),
-+                            child: Text(names[j], textAlign: TextAlign.center),
-+                          ),
-+                  ),
-+                ),
-+            ],
-+          ),
-+      ],
-+    );
 +  }
-+
-+  String badgeName(String id) => switch (id) {
-+    'sources' => 'Количество источников',
-+    'unread' => 'Непрочитано',
-+    'downloaded' => 'Загружено',
-+    'onDevice' => 'На устройстве',
-+    _ => id,
-+  };
 +}
 diff --git a/lib/src/widgets/manga_cover/widgets/manga_badges.dart b/lib/src/widgets/manga_cover/widgets/manga_badges.dart
-index 60d3099..150977e 100644
+index 60d3099..09408e5 100644
 --- a/lib/src/widgets/manga_cover/widgets/manga_badges.dart
 +++ b/lib/src/widgets/manga_cover/widgets/manga_badges.dart
 @@ -15,6 +15,8 @@ import '../../../features/library/presentation/library/controller/source_groups.
@@ -2364,7 +2518,7 @@ index 60d3099..150977e 100644
    const MangaBadgePreview({
      super.key,
      required this.unread,
-@@ -593,42 +645,60 @@ class MangaBadgePreview extends StatelessWidget {
+@@ -593,43 +645,98 @@ class MangaBadgePreview extends StatelessWidget {
    final bool unreadAsDot;
  
    @override
@@ -2455,9 +2609,47 @@ index 60d3099..150977e 100644
        ),
      );
    }
+ }
++
++/// The editor uses the library's real colors, glyphs, slants and typography.
++class EditorStrip extends StatelessWidget {
++  const EditorStrip(
++    this.ids, {
++    required this.right,
++    required this.dot,
++    super.key,
++  });
++  final List<String> ids;
++  final bool right, dot;
++  @override
++  Widget build(BuildContext context) {
++    final scheme = Theme.of(context).colorScheme;
++    final height = _stripHeight(context);
++    return _BadgeStrip(
++      side: right ? BadgeSide.right : BadgeSide.left,
++      height: height,
++      segments: [
++        for (final id in ids)
++          switch (id) {
++            'sources' => _sourcesSegment(2, scheme, height),
++            'downloaded' => _textSegment(
++              '5',
++              scheme.tertiary,
++              scheme.onTertiary,
++            ),
++            'onDevice' => _onDeviceSegment(scheme, height),
++            _ =>
++              dot
++                  ? _plainSegment(scheme.primary, height)
++                  : _textSegment('3', scheme.primary, scheme.onPrimary),
++          },
++      ],
++    );
++  }
++}
 diff --git a/test/remanga_ui_test.dart b/test/remanga_ui_test.dart
 new file mode 100644
-index 0000000..7004b38
+index 0000000..82088dd
 --- /dev/null
 +++ b/test/remanga_ui_test.dart
 @@ -0,0 +1,150 @@
@@ -2599,20 +2791,20 @@ index 0000000..7004b38
 +    );
 +    await tester.pumpAndSettle();
 +    final badge = find.byKey(const ValueKey('move-unread'));
-+    await tester.drag(badge, const Offset(158, 200));
++    await tester.drag(badge, const Offset(110, 178));
 +    await tester.pumpAndSettle();
 +    expect(positions, {'unread': 3, 'sources': 0, 'downloaded': 0});
 +    await tester.tap(find.byKey(const ValueKey('move-sources')));
 +    await tester.pumpAndSettle();
-+    await tester.ensureVisible(find.text('Снизу слева'));
-+    await tester.tap(find.text('Снизу слева'));
++    await tester.ensureVisible(find.byKey(const ValueKey('corner-2')));
++    await tester.tap(find.byKey(const ValueKey('corner-2')));
 +    await tester.pumpAndSettle();
 +    expect(positions, {'unread': 3, 'sources': 2, 'downloaded': 0});
 +    expect(tester.takeException(), isNull);
 +  });
 +}
 diff --git a/test/src/features/settings/library_badges_page_test.dart b/test/src/features/settings/library_badges_page_test.dart
-index a18e23b..01b5303 100644
+index a18e23b..0921a71 100644
 --- a/test/src/features/settings/library_badges_page_test.dart
 +++ b/test/src/features/settings/library_badges_page_test.dart
 @@ -6,15 +6,12 @@ import 'package:kuchie/src/features/settings/widgets/settings_group_card/setting
@@ -2633,7 +2825,7 @@ index a18e23b..01b5303 100644
      tester,
    ) async {
      tester.view.physicalSize = const Size(400, 900);
-@@ -47,17 +44,29 @@ void main() {
+@@ -47,17 +44,54 @@ void main() {
      await tester.tap(find.text('Badges'));
      await tester.pumpAndSettle();
  
@@ -2648,16 +2840,41 @@ index a18e23b..01b5303 100644
 +    expect(counter, findsOneWidget);
 +    await tester.tap(counter);
 +    await tester.pumpAndSettle();
-+    await tester.tap(find.text('Снизу справа'));
++    await tester.tap(find.byKey(const ValueKey('corner-3')));
 +    await tester.pumpAndSettle();
 +    expect(
 +      tester.widget<BadgeEditor>(find.byType(BadgeEditor)).positions['unread'],
 +      3,
 +    );
-+    await tester.ensureVisible(find.text('Прочитано / всего'));
-+    await tester.pumpAndSettle();
-+    expect(tester.takeException(), isNull);
-+    Navigator.of(tester.element(find.text('Прочитано / всего'))).pop();
++    for (final item in <String, Finder>{
++      'progress': find.text('53/56'),
++      'translation': find.byKey(const ValueKey('translation-dot')),
++      'shelf': find.textContaining('Читаю'),
++      'unread': counter,
++      'downloaded': find.byKey(const ValueKey('move-downloaded')),
++      'sources': find.byKey(const ValueKey('move-sources')),
++    }.entries) {
++      final toggle = find.byKey(ValueKey('toggle-${item.key}'));
++      await tester.ensureVisible(toggle);
++      await tester.pumpAndSettle();
++      final wasOn = item.value.evaluate().isNotEmpty;
++      await tester.tap(toggle);
++      await tester.pumpAndSettle();
++      expect(
++        item.value,
++        wasOn ? findsNothing : findsOneWidget,
++        reason: item.key,
++      );
++      await tester.tap(toggle);
++      await tester.pumpAndSettle();
++      expect(
++        item.value,
++        wasOn ? findsOneWidget : findsNothing,
++        reason: item.key,
++      );
++      expect(tester.takeException(), isNull);
++    }
++    Navigator.of(tester.element(find.byType(BadgeEditor))).pop();
 +    await tester.pumpAndSettle();
 +    await tester.tap(find.text('Badges'));
 +    await tester.pumpAndSettle();
