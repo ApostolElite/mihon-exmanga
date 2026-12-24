@@ -1,120 +1,234 @@
-diff --git a/lib/src/features/library/presentation/library/library_screen.dart b/lib/src/features/library/presentation/library/library_screen.dart
-index b2fbdf7..95e0098 100644
---- a/lib/src/features/library/presentation/library/library_screen.dart
-+++ b/lib/src/features/library/presentation/library/library_screen.dart
-@@ -38,6 +38,7 @@ import '../../../../widgets/shell/top_tabs.dart';
- import '../../../../widgets/shell/update_banner_state.dart';
- import '../../../../widgets/touch_tab_pager.dart';
- import '../../../local_collection/data/local_library_bridge.dart';
-+import '../../../local_collection/presentation/remanga_library.dart';
- import '../../../manga_book/data/updates/updates_repository.dart';
- import '../../../manga_book/widgets/update_status_popup_menu.dart';
- import '../../../offline/data/server_reachability.dart';
-@@ -106,7 +107,7 @@ Widget _libraryBody(
-       : null;
-   // Local mode has no server to report on.
-   final banners = ref.watch(localLibraryActiveProvider)
--      ? const <Widget>[]
-+      ? const <Widget>[ReLibraryButton()]
-       : [
-           ServerUnreachableBanner(
-             onRetry: () => ref.invalidate(
-@@ -351,9 +352,16 @@ class LibraryScreen extends HookConsumerWidget {
-       lastRunning.value = running;
-     });
+diff --git a/lib/src/features/library/presentation/library/widgets/library_manga_grid_view.dart b/lib/src/features/library/presentation/library/widgets/library_manga_grid_view.dart
+index 4a86775..fe608e8 100644
+--- a/lib/src/features/library/presentation/library/widgets/library_manga_grid_view.dart
++++ b/lib/src/features/library/presentation/library/widgets/library_manga_grid_view.dart
+@@ -25,6 +25,8 @@ import '../../../../../widgets/manga_cover/list/manga_cover_list_tile.dart';
+ import '../../../../../widgets/manga_cover/providers/manga_cover_providers.dart';
+ import '../../../../../widgets/scroll_bottom_inset.dart';
+ import '../../../../local_collection/data/local_library_bridge.dart';
++import '../../../../local_collection/data/remanga_sync.dart';
++import '../../../../local_collection/presentation/remanga_library.dart';
+ import '../../../../manga_book/domain/manga/manga_model.dart';
+ import '../../../../manga_book/presentation/manga_details/controller/resume_chapter.dart';
+ import '../../../../settings/presentation/appearance/widgets/grid_cover_width_slider/grid_cover_width_slider.dart';
+@@ -143,6 +145,9 @@ class LibraryMangaSliver extends ConsumerWidget {
+         ref.watch(gridMinWidthProvider) ??
+         DBKeys.gridMangaCoverMinWidth.initial;
+     final iosCoverGrid = supportsAppleGlass(context);
++    final compact=ref.watch(localLibraryActiveProvider)&&displayMode!=DisplayMode.coverOnly;
++    final shelf=compact&&ref.watch(reSyncProvider.select((s)=>s.showShelf&&s.snapshot!=null));
++    final captionHeight=MediaQuery.textScalerOf(context).scale(13)*(shelf?4.7:3.6)+10.0;
+     final columns = coverGridColumns(context, ref);
+     final spacing = iosCoverGrid ? kCoverGridGap : 2.0;
  
--    return groupType == LibraryGroup.byDefault
-+    final bookmarks = useState(false);
-+    final local = ref.watch(localLibraryActiveProvider);
-+    if (local && bookmarks.value) {
-+      return ReLibrary(back: () => bookmarks.value = false);
-+    }
-+    final library = groupType == LibraryGroup.byDefault
-         ? _DefaultLibraryScreen(categoryId: categoryId)
-         : _GroupedLibraryScreen(groupType: groupType);
-+    if (!local) return library;
-+    return ReLibraryScope(open: () => bookmarks.value = true, child: library);
+@@ -174,14 +179,14 @@ class LibraryMangaSliver extends ConsumerWidget {
+     }
+ 
+     SliverGridDelegate uniformDelegate({required bool titleBelow}) {
+-      if (!iosCoverGrid) {
++      if (!iosCoverGrid && !compact) {
+         return mangaCoverUniformGridDelegate(
+           gridWidth,
+           columns,
+           titleBelow: titleBelow,
+         );
+       }
+-      final titleExtent = titleBelow ? kGridTitleExtent : 0.0;
++      final titleExtent = compact?captionHeight:(titleBelow ? kGridTitleExtent : 0.0);
+       return columns > 0
+           ? MangaCoverFixedCountGridDelegate(
+               crossAxisCount: columns,
+@@ -217,8 +222,8 @@ class LibraryMangaSliver extends ConsumerWidget {
+     Widget grid({bool titleBelow = false, bool showTitle = true}) {
+       Widget tile(BuildContext context, int index) {
+         final manga = items[index];
+-        return MangaCoverGridTile(
+-          key: ValueKey<int>(manga.id),
++        final tile = MangaCoverGridTile(
++          key: compact?null:ValueKey<int>(manga.id),
+           manga: manga,
+           coverImage: coverOf(manga),
+           fallbackCoverImage: fallbackCoverOf(manga),
+@@ -230,8 +235,8 @@ class LibraryMangaSliver extends ConsumerWidget {
+           onLongPress: onLongPress == null ? null : () => onLongPress!(manga),
+           onContinueReading: continueReadingFor(manga),
+           showCountBadges: true,
+-          showTitle: showTitle,
+-          titleBelow: titleBelow,
++          showTitle: !compact&&showTitle,
++          titleBelow: !compact&&titleBelow,
+           showDarkOverlay: false,
+           gridStyle: gridStyle,
+           outlineOnCovers: outlineOnCovers,
+@@ -241,6 +246,11 @@ class LibraryMangaSliver extends ConsumerWidget {
+               : null,
+           cardMargin: iosCoverGrid ? EdgeInsets.zero : null,
+         );
++        if(!compact)return tile;
++        return Column(key:ValueKey<int>(manga.id),mainAxisSize:MainAxisSize.min,crossAxisAlignment:CrossAxisAlignment.stretch,children:[
++          if(gridStyle==LibraryGridStyle.uniform) Expanded(child:tile) else tile,
++          ReCaption(id:manga.id,title:manga.title??'',open:()=>onOpen(manga),height:captionHeight),
++        ]);
+       }
+ 
+       final Widget sliver = switch (gridStyle) {
+diff --git a/lib/src/features/local_collection/data/local_library_bridge.dart b/lib/src/features/local_collection/data/local_library_bridge.dart
+index c6fc56b..14fe32e 100644
+--- a/lib/src/features/local_collection/data/local_library_bridge.dart
++++ b/lib/src/features/local_collection/data/local_library_bridge.dart
+@@ -15,6 +15,8 @@ import '../../library/domain/category/category_model.dart';
+ import '../../manga_book/domain/manga/manga_model.dart';
+ import '../../tracking/data/local/local_track_store.dart';
+ import 'local_catalog.dart';
++import 'remanga_sync.dart';
++import 'remanga_shelves.dart' show number;
+ import 'local_collection_platform.dart';
+ import 'local_collection_providers.dart';
+ import 'local_collection_services.dart';
+@@ -139,6 +141,7 @@ Future<bool> localLibraryChanged(
+ final localLibraryIndexProvider = FutureProvider<LocalLibraryIndex>((
+   ref,
+ ) async {
++  final snapshot = ref.watch(reSyncProvider.select((s)=>s.snapshot));
+   final services = await ref.watch(localCollectionServicesProvider.future);
+   final catalog = services.catalog;
+   // Taken before reading: a write during the read makes the next pull read
+@@ -178,13 +181,16 @@ final localLibraryIndexProvider = FutureProvider<LocalLibraryIndex>((
+   final extensions = <String, LocalExtension>{
+     for (final extension in listed) extension.id: extension,
+   };
++  final re = listed.where((e)=>e.enabled&&e.id.endsWith(reSource)).firstOrNull;
++  final merged = re!=null && snapshot!=null ? snapshot.merge(all,re) : all;
+   final index = buildLocalLibraryIndex(
++    reSnapshot:snapshot,
+     series: [
+-      for (final book in all)
++      for (final book in merged)
+         if (book.inLibrary) book,
+     ],
+-    lookup: all,
+-    categoryNames: names,
++    lookup: merged,
++    categoryNames: {...names,if(re!=null&&snapshot!=null)for(final name in snapshot.names.values)'ReManga · $name'}.toList(),
+     categoryOrder: preferences.categoryOrder.value,
+     hiddenCategories: preferences.hiddenCategories.value,
+     details: details,
+@@ -247,6 +253,7 @@ final localDownloadQueueProvider =
+ 
+ /// Builds the index; separate from the provider so tests need no catalog.
+ LocalLibraryIndex buildLocalLibraryIndex({
++  ReSnapshot? reSnapshot,
+   required List<LocalSeries> series,
+   List<LocalSeries> lookup = const [],
+   required List<String> categoryNames,
+@@ -300,7 +307,9 @@ LocalLibraryIndex buildLocalLibraryIndex({
+       counts[name] = (counts[name] ?? 0) + 1;
+     }
+     final extension = extensions[book.source?.sourceId];
++    final reRow=reSnapshot?.of(book);
+     final shown = (
++      reRow:reRow,
+       details: details[book.id],
+       onlineRead: onlineReads[book.id],
+       extension: extension == null
+@@ -326,6 +335,7 @@ LocalLibraryIndex buildLocalLibraryIndex({
+         id: id,
+         categoryIds: [for (final name in known) localCategoryId(name)],
+         details: shown.details,
++        reRead:number(reRow?['read']),reTotal:number(reRow?['total']),
+         onlineRead: shown.onlineRead,
+         extension: extension,
+       ),
+@@ -379,7 +389,7 @@ ImageProvider? localSeriesCover(
+     return VersionedFileImage(kept);
    }
+   if (book.source?.cover case final remote?) {
+-    return NetworkImage(remote.toString());
++    return NetworkImage(remote.toString(),headers:reDir(book)==null?null:const {'Referer':'https://remanga.org/'});
+   }
+   return null;
  }
+@@ -414,6 +424,7 @@ Map<String, dynamic> _categoryJson({
+ /// chapters saved here, read or not.
+ Map<String, dynamic> localMangaJson(
+   LocalSeries book, {
++  int? reRead, int? reTotal,
+   required int id,
+   required List<int> categoryIds,
+   LocalLibraryDetails? details,
+@@ -472,11 +483,11 @@ Map<String, dynamic> localMangaJson(
+                 'lastReadAt': '${lastReadAt.millisecondsSinceEpoch ~/ 1000}',
+               },
+             },
+-      'unreadCount': unread,
++      'unreadCount': reTotal!=null&&reRead!=null?(reTotal-reRead).clamp(0,reTotal):unread,
+     },
+     'chapters': {
+       '__typename': 'ChapterNodeList',
+-      'totalCount': book.chapters.length,
++      'totalCount': reTotal??book.chapters.length,
+     },
+     'hasDuplicateChapters': false,
+     'chaptersAge': null,
+diff --git a/lib/src/features/local_collection/data/local_manga_book_repository.dart b/lib/src/features/local_collection/data/local_manga_book_repository.dart
+index 9b21ec4..9b9ec1a 100644
+--- a/lib/src/features/local_collection/data/local_manga_book_repository.dart
++++ b/lib/src/features/local_collection/data/local_manga_book_repository.dart
+@@ -24,6 +24,7 @@ import '../../sync/controller/server_only_series.dart';
+ import '../../sync/data/suwayomi/suwayomi_identity.dart';
+ import 'chapter_page_resolver.dart';
+ import 'local_catalog.dart';
++import 'remanga_sync.dart';
+ import 'local_collection_providers.dart';
+ import 'local_collection_services.dart';
+ import 'local_cover_keeper.dart';
+@@ -199,7 +200,9 @@ class LocalMangaBookRepository extends MangaBookRepository {
  
-@@ -511,10 +519,13 @@ class _DefaultLibraryToggledSearch extends HookConsumerWidget {
-             child: Emoticons(
-               illustration: KuchieCharacterPhase.empty,
-               title: context.l10n.noVisibleCategories,
--              button: TextButton(
--                onPressed: () => const EditCategoriesRoute().push(context),
--                child: Text(context.l10n.categories),
--              ),
-+              button: Column(mainAxisSize: MainAxisSize.min, children: [
-+                const ReLibraryButton(),
-+                TextButton(
-+                  onPressed: () => const EditCategoriesRoute().push(context),
-+                  child: Text(context.l10n.categories),
-+                ),
-+              ]),
-             ),
-           );
-         } else {
-@@ -776,10 +787,13 @@ class _DefaultLibraryStickySearch extends HookConsumerWidget {
-               body: Emoticons(
-                 illustration: KuchieCharacterPhase.empty,
-                 title: context.l10n.noVisibleCategories,
--                button: TextButton(
--                  onPressed: () => const EditCategoriesRoute().push(context),
--                  child: Text(context.l10n.categories),
--                ),
-+                button: Column(mainAxisSize: MainAxisSize.min, children: [
-+                  const ReLibraryButton(),
-+                  TextButton(
-+                    onPressed: () => const EditCategoriesRoute().push(context),
-+                    child: Text(context.l10n.categories),
-+                  ),
-+                ]),
-               ),
-             ),
-           );
-@@ -1053,10 +1067,13 @@ class _GroupedLibraryToggledSearch extends HookConsumerWidget {
-               body: Emoticons(
-                 illustration: KuchieCharacterPhase.empty,
-                 title: context.l10n.noVisibleCategories,
--                button: TextButton(
--                  onPressed: () => const EditCategoriesRoute().push(context),
--                  child: Text(context.l10n.categories),
--                ),
-+                button: Column(mainAxisSize: MainAxisSize.min, children: [
-+                  const ReLibraryButton(),
-+                  TextButton(
-+                    onPressed: () => const EditCategoriesRoute().push(context),
-+                    child: Text(context.l10n.categories),
-+                  ),
-+                ]),
-               ),
-             ),
-           );
-@@ -1295,10 +1312,13 @@ class _GroupedLibraryStickySearch extends HookConsumerWidget {
-               body: Emoticons(
-                 illustration: KuchieCharacterPhase.empty,
-                 title: context.l10n.noVisibleCategories,
--                button: TextButton(
--                  onPressed: () => const EditCategoriesRoute().push(context),
--                  child: Text(context.l10n.categories),
--                ),
-+                button: Column(mainAxisSize: MainAxisSize.min, children: [
-+                  const ReLibraryButton(),
-+                  TextButton(
-+                    onPressed: () => const EditCategoriesRoute().push(context),
-+                    child: Text(context.l10n.categories),
-+                  ),
-+                ]),
-               ),
-             ),
-           );
+   /// A series read but never saved, after a restart: History still knows
+   /// it, though it is neither in the library nor browsed this time.
+-  Future<LocalSeries?> _readSeries(String seriesId) async => (await _ref.read(
++  Future<LocalSeries?> _readSeries(String seriesId) async =>
++      _ref.read(localLibraryIndexProvider).value?.series[localLibraryId(seriesId)] ??
++      (await _ref.read(
+     localHistoryIndexProvider.future,
+   )).series[localLibraryId(seriesId)];
+ 
+@@ -547,6 +550,9 @@ class LocalMangaBookRepository extends MangaBookRepository {
+     if (fresh) {
+       failed ? _failedChecks.add(mangaId) : _failedChecks.remove(mangaId);
+     }
++    if(rows.isNotEmpty && _ref.mounted){
++      _ref.read(reSyncProvider).remember(series.id,rows.where((c)=>c.user.isRead==true).length,rows.length);
++    }
+     return rows;
+   }
+ 
+@@ -789,6 +795,19 @@ class LocalMangaBookRepository extends MangaBookRepository {
+         }
+       }
+     }
++    if(_ref.mounted && patch.isRead!=null){
++      for(final id in bySeries.keys){
++        final sync=_ref.read(reSyncProvider);
++        final known=_chapters[id];
++        if(known!=null){
++          final marks=await services.catalog.chapterMarks(id);
++          sync.remember(id,known.where((c)=>marks[c.id]?.read==true).length,known.length);
++        }
++        if(_ref.mounted && patch.isRead==true){
++          sync.afterRead(_ref.read(localLibraryIndexProvider).value?.series[localLibraryId(id)]);
++        }
++      }
++    }
+     _changed(reading: patch.lastPageRead != null);
+   }
+ 
 diff --git a/lib/src/features/local_collection/data/remanga_shelves.dart b/lib/src/features/local_collection/data/remanga_shelves.dart
 new file mode 100644
-index 0000000..dd7d82f
+index 0000000..7a287ee
 --- /dev/null
 +++ b/lib/src/features/local_collection/data/remanga_shelves.dart
-@@ -0,0 +1,284 @@
+@@ -0,0 +1,313 @@
 +// Mozilla Public License 2.0, https://mozilla.org/MPL/2.0/
 +import 'dart:convert';
 +import 'dart:io';
@@ -245,6 +359,9 @@ index 0000000..dd7d82f
 +    'kind': label(t['type']),
 +    'year': number(t['issue_year']),
 +    'status': label(t['status']),
++    'translation': translationName(
++      t['translate_status'] ?? row['translate_status'],
++    ),
 +    'read': number(row['read_progress']) ?? ((total ?? 0) > 0 ? 0 : null),
 +    'total': (total ?? 0) > 0 ? total : number(t['count_chapters']),
 +  };
@@ -345,6 +462,10 @@ index 0000000..dd7d82f
 +    }
 +    return {
 +      'schema': 1,
++      'translations': true,
++      'lastFull': full || old == null
++          ? DateTime.now().millisecondsSinceEpoch
++          : old['lastFull'],
 +      'user': user,
 +      'updated': DateTime.now().millisecondsSinceEpoch,
 +      'shelves': shelves,
@@ -362,6 +483,11 @@ index 0000000..dd7d82f
 +      final updated = card(row, item['shelf'], item['page'] ?? 1);
 +      fresh[updated['id']] = updated;
 +    }
++    for (final old in (data['items'] as List).cast<Json>()) {
++      final newItem = fresh[old['id']];
++      if (newItem != null && label(newItem['translation']).isEmpty)
++        newItem['translation'] = old['translation'];
++    }
 +    return {
 +      ...data,
 +      'items': [
@@ -378,6 +504,7 @@ index 0000000..dd7d82f
 +      if (title['dir'] != item['dir'])
 +        throw const FormatException('wrong title');
 +      id = number(title['id']);
++      item = {...item, ...card(title, target ?? 0, 1)};
 +    }
 +    if (id == null || id <= 0) throw const FormatException('id');
 +    if (target != null &&
@@ -399,711 +526,831 @@ index 0000000..dd7d82f
 +    };
 +  }
 +}
-diff --git a/lib/src/features/local_collection/presentation/remanga_library.dart b/lib/src/features/local_collection/presentation/remanga_library.dart
++
++String translationName(Object? raw) {
++  final name = label(raw);
++  if (name.isNotEmpty && int.tryParse(name) == null) return name;
++  return switch (number(raw is Map ? raw['id'] : raw)) {
++    1 => 'Закончен',
++    2 => 'Продолжается',
++    3 => 'Заморожен',
++    4 => 'Нет переводчика',
++    5 => 'Не переводится (лицензировано)',
++    _ => '',
++  };
++}
++
++String reKey(String dir) =>
++    dir.replaceFirst(RegExp(r'^<\d{2}\.\d{2}\.\d{4}>'), '');
+diff --git a/lib/src/features/local_collection/data/remanga_sync.dart b/lib/src/features/local_collection/data/remanga_sync.dart
 new file mode 100644
-index 0000000..4147ab1
+index 0000000..3178353
 --- /dev/null
-+++ b/lib/src/features/local_collection/presentation/remanga_library.dart
-@@ -0,0 +1,708 @@
++++ b/lib/src/features/local_collection/data/remanga_sync.dart
+@@ -0,0 +1,426 @@
 +// Mozilla Public License 2.0, https://mozilla.org/MPL/2.0/
++import 'dart:async';
 +import 'dart:convert';
 +import 'dart:io';
 +
-+import 'package:cached_network_image/cached_network_image.dart';
 +import 'package:crypto/crypto.dart';
-+import 'package:flutter/material.dart';
-+import 'package:hooks_riverpod/hooks_riverpod.dart';
++import 'package:flutter/widgets.dart';
++import 'package:hooks_riverpod/legacy.dart';
++import 'package:shared_preferences/shared_preferences.dart';
 +
-+import '../data/local_catalog.dart';
-+import '../data/local_collection_providers.dart';
-+import '../data/local_collection_services.dart';
-+import '../data/local_library_bridge.dart';
-+import '../data/local_network_settings.dart';
-+import '../data/local_sources.dart';
-+import '../data/remanga_shelves.dart';
-+import 'local_source_actions.dart';
++import 'local_catalog.dart';
++import 'local_collection_providers.dart';
++import 'local_collection_services.dart';
++import 'local_network_settings.dart';
++import 'local_sources.dart';
++import 'remanga_shelves.dart';
 +
-+const _source = ':2310050891939828026';
-+
-+class ReLibraryScope extends InheritedWidget {
-+  const ReLibraryScope({super.key, required this.open, required super.child});
-+  final VoidCallback open;
-+  @override
-+  bool updateShouldNotify(ReLibraryScope oldWidget) => oldWidget.open != open;
++const reSource = ':2310050891939828026';
++String? reDir(LocalSeries? book) {
++  final src = book?.source;
++  if (src == null || !src.sourceId.endsWith(reSource)) return null;
++  final parts = Uri.tryParse(src.locator)?.pathSegments;
++  return parts != null && parts.length == 2 && parts.first == 'manga'
++      ? parts.last
++      : null;
 +}
 +
-+class ReLibraryButton extends StatelessWidget {
-+  const ReLibraryButton({super.key});
-+  @override
-+  Widget build(BuildContext context) {
-+    final scope = context.dependOnInheritedWidgetOfExactType<ReLibraryScope>();
-+    if (scope == null) return const SizedBox.shrink();
-+    return Center(
-+      child: TextButton.icon(
-+        onPressed: scope.open,
-+        icon: const Icon(Icons.bookmarks_outlined, size: 17),
-+        label: const Text('Закладки ReManga'),
-+        style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
-+      ),
-+    );
++final reSyncProvider = ChangeNotifierProvider<ReSync>((ref) {
++  final sync = ReSync(() => ref.read(localCollectionServicesProvider.future));
++  unawaited(Future.microtask(sync.start));
++  return sync;
++});
++
++class ReSnapshot {
++  ReSnapshot(this.raw)
++    : rows = {
++        for (final row in (raw['items'] as List).cast<Json>())
++          reKey(row['dir']): row,
++      },
++      names = {
++        for (final shelf in raw['shelves'])
++          shelf['id'] as int: shelf['name'] as String,
++      };
++  final Json raw;
++  final Map<String, Json> rows;
++  final Map<int, String> names;
++  Json? of(LocalSeries? book) {
++    final dir = reDir(book);
++    return dir == null ? null : rows[reKey(dir)];
++  }
++
++  // Project bookmarks onto the native index. Never remove downloads or
++  // overwrite local category membership when an account or shelf changes.
++  List<LocalSeries> merge(List<LocalSeries> books, LocalExtension ext) {
++    final merged = <LocalSeries>[];
++    final seen = <String>{};
++    LocalSeries project(LocalSeries book, Json row) {
++      final name = names[row['shelf']];
++      final src = book.source;
++      final cover = Uri.tryParse(label(row['cover']));
++      return LocalSeries(
++        id: book.id,
++        title: book.title,
++        chapters: book.chapters,
++        customCover: book.customCover,
++        source: src != null && cover != null && cover.scheme == 'https'
++            ? LocalSeriesSource(
++                sourceId: src.sourceId,
++                mangaId: src.mangaId,
++                locator: src.locator,
++                cover: cover,
++                genres: src.genres,
++                sourceName: src.sourceName,
++                webUrl: src.webUrl,
++              )
++            : src,
++        categories: {
++          ...book.categories,
++          if (name != null) 'ReManga · $name',
++        }.toList(),
++      );
++    }
++
++    for (final book in books) {
++      final row = of(book);
++      if (row == null) {
++        merged.add(book);
++        continue;
++      }
++      seen.add(reKey(row['dir']));
++      merged.add(project(book, row));
++    }
++    for (final entry in rows.entries) {
++      if (seen.contains(entry.key)) continue;
++      final row = entry.value;
++      final locator = Uri(pathSegments: ['', 'manga', row['dir'] as String])
++          .toString();
++      final id = sha256.convert(utf8.encode(locator)).toString();
++      final src = LocalSeriesSource(
++        sourceId: ext.id,
++        mangaId: id,
++        locator: locator,
++        sourceName: ext.name,
++        cover: row['cover'] == null ? null : Uri.tryParse(row['cover']),
++      );
++      merged.add(
++        project(
++          LocalSeries(
++            id: localSourceSeriesId(ext, id),
++            title: row['title'],
++            chapters: const [],
++            source: src,
++          ),
++          row,
++        ),
++      );
++    }
++    return merged;
 +  }
 +}
 +
-+class ReLibrary extends ConsumerStatefulWidget {
-+  const ReLibrary({super.key, required this.back});
-+  final VoidCallback back;
-+  @override
-+  ConsumerState<ReLibrary> createState() => _ReLibraryState();
-+}
-+
-+class _ReLibraryState extends ConsumerState<ReLibrary>
-+    with WidgetsBindingObserver {
-+  Json? data;
-+  bool busy = false;
-+  String? error;
-+  String? owner;
-+  String filter = '';
-+  int? selected;
++class ReSync extends ChangeNotifier with WidgetsBindingObserver {
++  ReSync(this.services);
++  final Future<LocalCollectionServices> Function() services;
++  final prefs = SharedPreferencesAsync();
++  bool enabled = false,
++      busy = false,
++      ready = false,
++      dead = false,
++      showProgress = true,
++      showTranslation = true,
++      showShelf = true;
 +  int loaded = 0;
-+  bool alpha = false;
-+  static const device = -1;
-+
-+  @override
-+  void initState() {
-+    super.initState();
-+    WidgetsBinding.instance.addObserver(this);
-+    _load();
++  int generation = 0;
++  String? error;
++  String? session;
++  ReSnapshot? snapshot;
++  Timer? timer;
++  final counts = <String, (int, int)>{};
++  final timers = <String, Timer>{};
++  void emit() {
++    if (!dead) notifyListeners();
 +  }
 +
-+  @override
-+  void dispose() {
-+    WidgetsBinding.instance.removeObserver(this);
-+    super.dispose();
++  Future<void> start() async {
++    if (dead) return;
++    WidgetsBinding.instance.addObserver(this);
++    try {
++      final p = await prefs.getAll();
++      enabled = p['re.library'] == true;
++      showProgress = p['re.progress'] != false;
++      showTranslation = p['re.translation'] != false;
++      showShelf = p['re.shelf'] != false;
++      ready = true;
++      emit();
++      if (dead) return;
++      timer = Timer.periodic(const Duration(hours: 6), (_) => refresh());
++      if (enabled) await refresh();
++    } catch (_) {
++      error = 'Не удалось загрузить настройки';
++      ready = true;
++      emit();
++    }
 +  }
 +
 +  @override
 +  void didChangeAppLifecycleState(AppLifecycleState state) {
-+    if (state == AppLifecycleState.resumed && !busy) _load();
++    if (state == AppLifecycleState.resumed && enabled) unawaited(refresh());
 +  }
 +
-+  Future<String?> _token() async => sessionToken(
-+    await LocalNetworkSettings.instance.siteCookies(
-+      Uri.parse('https://remanga.org'),
-+    ),
-+  );
-+  String _hash(String x) => sha256.convert(utf8.encode(x)).toString();
-+  Future<void> _load({
-+    bool full = false,
-+    Json? item,
-+    int? target,
-+    bool edit = false,
-+    bool checkPage = false,
-+  }) async {
-+    if (busy || !mounted) return;
-+    setState(() {
-+      busy = true;
-+      error = null;
-+      loaded = 0;
-+    });
-+    try {
-+      final services = await ref.read(localCollectionServicesProvider.future);
-+      final token = await _token();
-+      if (!mounted) return;
-+      final key = token == null ? null : _hash(token);
-+      if (owner != key) {
-+        setState(() {
-+          owner = key;
-+          data = null;
-+          selected = null;
-+        });
-+        if (edit || checkPage)
-+          throw const ShelfError('Аккаунт изменился. Обновите список.');
++  @override
++  void dispose() {
++    dead = true;
++    generation++;
++    timer?.cancel();
++    for (final t in timers.values) {
++      t.cancel();
++    }
++    WidgetsBinding.instance.removeObserver(this);
++    super.dispose();
++  }
++
++  void setOption(String key, bool on) {
++    if (key == 'progress') showProgress = on;
++    if (key == 'translation') showTranslation = on;
++    if (key == 'shelf') showShelf = on;
++    if (key == 'library') {
++      enabled = on;
++      if (!on) {
++        cancel();
++        snapshot = null;
++        session = null;
++        error = null;
 +      }
-+      if (token == null)
++    }
++    unawaited(prefs.setBool('re.$key', on));
++    emit();
++    if (key == 'library' && on) unawaited(refresh());
++  }
++
++  void cancel() {
++    generation++;
++    busy = false;
++    emit();
++  }
++
++  void remember(String id, int read, int total) {
++    if (total == 0 || counts[id] == (read, total)) return;
++    counts[id] = (read, total);
++    scheduleMicrotask(emit);
++  }
++
++  final checked = <String>{};
++  void prefill(LocalSeries book) {
++    if (counts.containsKey(book.id) || !checked.add(book.id)) return;
++    scheduleMicrotask(() async {
++      if (dead) return;
++      try {
++        final svc = await services();
++        final marks = await svc.catalog.chapterMarks(book.id);
++        final read = {
++          for (final ch in book.chapters)
++            if (ch.lastReadAt != null) ch.id,
++          for (final m in marks.entries)
++            if (m.value.read == true) m.key,
++        };
++        final reference = localSeriesReference(book);
++        var ids = book.chapters.map((c) => c.id).toSet();
++        if (reference != null) {
++          final src = await svc.sources.resolveSeries(reference, book.title);
++          final saved = await svc.sources.savedChaptersOf(
++            src.extension,
++            src.manga,
++          );
++          if (saved != null) ids.addAll(saved.map((c) => c.id));
++        }
++        if (!dead && !counts.containsKey(book.id))
++          remember(book.id, ids.intersection(read).length, ids.length);
++      } catch (_) {
++        checked.remove(book.id);
++      }
++    });
++  }
++
++  void afterRead(LocalSeries? book) {
++    final dir = reDir(book);
++    if (dir == null || !enabled) return;
++    timers.remove(dir)?.cancel();
++    timers[dir] = Timer(const Duration(seconds: 5), () {
++      timers.remove(dir);
++      final x = snapshot?.rows[reKey(dir)];
++      if (x != null && x['page'] != null) unawaited(refresh(page: x));
++    });
++  }
++
++  Future<String?> token() async => sessionToken(
++    await LocalNetworkSettings.instance
++        .siteCookies(Uri.parse('https://remanga.org'))
++        .timeout(const Duration(seconds: 5)),
++  );
++  Future<void> refresh({
++    bool full = false,
++    Json? page,
++    Json? change,
++    int? target,
++  }) async {
++    if (!enabled || dead || busy) return;
++    final run = ++generation;
++    busy = true;
++    error = null;
++    loaded = 0;
++    emit();
++    bool active() => !dead && enabled && generation == run;
++    try {
++      final svc = await services().timeout(const Duration(seconds: 10));
++      final auth = await token();
++      if (!active()) return;
++      final key = auth == null
++          ? null
++          : sha256.convert(utf8.encode(auth)).toString();
++      if (key != session) {
++        session = key;
++        snapshot = null;
++        emit();
++        if (change != null || page != null)
++          throw const ShelfError('Сеанс изменился. Обновите закладки.');
++      }
++      if (auth == null)
 +        throw const ShelfError(
-+          'Войдите на remanga.org через WebView в источнике ExManga и нажмите «Обновить».',
++          'Войдите на remanga.org через WebView источника ExManga и нажмите «Синхронизировать».',
 +        );
-+      final folder = Directory(
-+        '${services.sources.cacheDirectory.path}/remanga',
++      final sources = await svc.sources.sources().timeout(
++        const Duration(seconds: 10),
 +      );
++      if (!sources.any((x) => x.enabled && x.id.endsWith(reSource)))
++        throw const ShelfError('Установите и включите расширение ExManga.');
++      final folder = Directory('${svc.sources.cacheDirectory.path}/remanga');
++      final binding = File('${folder.path}/current');
 +      Future<Json> fetch(
 +        String path,
-+        Map<String, String> query,
++        Map<String, String> q,
 +        String method,
 +        Json? body,
 +      ) async {
-+        if (!mounted || await _token() != token)
-+          throw const ShelfError('Вход изменился. Откройте закладки заново.');
-+        return siteRequest(token, path, query, method, body);
++        if (!active()) throw const ShelfError('Отменено');
++        if (method != 'GET' && await token() != auth)
++          throw const ShelfError('Вход изменился.');
++        return siteRequest(
++          auth,
++          path,
++          q,
++          method,
++          body,
++        ).timeout(const Duration(seconds: 25));
 +      }
 +
-+      // A refreshed WebView cookie does not invalidate hundreds of entries.
-+      // Only reuse a snapshot after matching this session or confirming the user ID.
-+      final binding = File('${folder.path}/current');
 +      int? user;
 +      if (await binding.exists()) {
 +        final parts = (await binding.readAsString()).split(':');
 +        if (parts.length == 2 && parts.first == key)
 +          user = int.tryParse(parts.last);
 +      }
-+      int? verified;
 +      if (user == null) {
-+        verified = await ReShelfStore(binding, fetch).account();
-+        user = verified;
++        user = await ReShelfStore(binding, fetch).account();
++        if (!active()) return;
 +        await folder.create(recursive: true);
 +        await binding.writeAsString('$key:$user', flush: true);
 +      }
 +      final store = ReShelfStore(File('${folder.path}/$user.json'), fetch);
-+      final before = data ?? await store.load();
-+      if (!mounted) return;
-+      if (before != null) setState(() => data = before);
-+      final age =
-+          DateTime.now().millisecondsSinceEpoch -
-+          (number(before?['updated']) ?? 0);
-+      Json value;
-+      if (edit && item != null && before != null) {
-+        value = await store.move(before, item, target);
-+      } else if (checkPage && item != null && before != null) {
-+        value = await store.recheck(before, item);
++      final old = snapshot?.raw ?? await store.load();
++      if (!active()) return;
++      if (old != null && snapshot == null) {
++        snapshot = ReSnapshot(old);
++        emit();
++      }
++      Json next;
++      if ((change != null || page != null) && old == null)
++        throw const ShelfError('Сначала обновите закладки.');
++      if (change != null && old != null) {
++        next = await store.move(old, change, target);
++      } else if (page != null && old != null) {
++        next = await store.recheck(old, page);
 +      } else {
++        final age =
++            DateTime.now().millisecondsSinceEpoch -
++            (number(old?['updated']) ?? 0);
 +        if (!full &&
-+            before != null &&
++            old?['translations'] == true &&
 +            age >= 0 &&
 +            age < const Duration(hours: 6).inMilliseconds)
 +          return;
-+        value = await store.sync(
-+          before,
-+          full: full,
-+          verifiedUser: verified,
++        next = await store.sync(
++          old,
++          full:
++              full ||
++              DateTime.now().millisecondsSinceEpoch -
++                      (number(old?['lastFull']) ?? 0) >=
++                  const Duration(days: 7).inMilliseconds ||
++              old?['translations'] != true,
++          verifiedUser: user,
 +          progress: (n) {
-+            if (mounted) setState(() => loaded = n);
++            if (active()) {
++              loaded = n;
++              emit();
++            }
 +          },
 +        );
++        // Some bookmark responses omit translation state. Use filtered catalog
++        // batches, never one request for every title.
++        final missing = {
++          for (final x in (next['items'] as List).cast<Json>())
++            if (label(x['translation']).isEmpty) x['id']: x,
++        };
++        for (final key in missing.values.map((x) => x['shelf']).toSet()) {
++          for (
++            var p = 1;
++            p <= 100 && missing.values.any((x) => x['shelf'] == key);
++            p++
++          ) {
++            try {
++              final result = await store.get('search/catalog', {
++                'bookmarks': '$key',
++                'count': '50',
++                'page': '$p',
++                'ordering': '-chapter_date',
++              });
++              final rows = (result['results'] as List).cast<Json>();
++              for (final row in rows) {
++                final item = missing.remove(number(row['id']));
++                if (item != null)
++                  item['translation'] = translationName(
++                    row['translate_status'],
++                  );
++              }
++              if (result['next'] == null || rows.isEmpty) break;
++            } catch (_) {
++              break;
++            }
++          }
++        }
 +      }
-+      if (!mounted) return;
-+      if (await _token() != token)
-+        throw const ShelfError('Аккаунт изменился. Обновите список.');
-+      await store.save(value);
-+      if (!mounted) return;
-+      setState(() {
-+        data = value;
-+        if (selected != device &&
-+            !(value['shelves'] as List).any((s) => s['id'] == selected))
-+          selected = null;
-+      });
-+      if (edit)
-+        _message(
-+          target == null
-+              ? 'Закладка удалена с ReManga'
-+              : 'Сохранено на ReManga',
-+        );
++      if (!active()) return;
++      if (await token() != auth) {
++        snapshot = null;
++        throw const ShelfError('Аккаунт изменился. Повторите вход.');
++      }
++      if (!active()) return;
++      await store.save(next);
++      if (active()) snapshot = ReSnapshot(next);
 +    } catch (e) {
-+      if (!mounted) return;
-+      setState(() {
++      if (active()) {
 +        error = e is ShelfError
 +            ? e.message
-+            : 'Не удалось обновить закладки. Проверьте соединение и повторите.';
-+        if (e is ShelfError &&
-+            (error!.contains('изменил') || error!.contains('вход и доступ')))
-+          data = null;
-+      });
-+    } finally {
-+      if (mounted) setState(() => busy = false);
-+    }
-+  }
-+
-+  void _message(String message) {
-+    if (mounted)
-+      ScaffoldMessenger.of(context)
-+          .showSnackBar(SnackBar(content: Text(message)));
-+  }
-+
-+  Future<LocalExtension> _extension(LocalCollectionServices services) async {
-+    for (final source in await services.sources.sources()) {
-+      if (source.enabled &&
-+          source.id.endsWith(_source) &&
-+          source.homepage?.host == 'remanga.org')
-+        return source;
-+    }
-+    throw const ShelfError(
-+      'Установите и включите расширение ExManga для Kuchie.',
-+    );
-+  }
-+
-+  LocalSeriesSource _sourceOf(LocalExtension ext, Json item) {
-+    final locator = Uri(pathSegments: ['', 'manga', item['dir'] as String])
-+        .toString();
-+    return LocalSeriesSource(
-+      sourceId: ext.id,
-+      mangaId: _hash(locator),
-+      locator: locator,
-+      sourceName: ext.name,
-+      cover: item['cover'] == null ? null : Uri.tryParse(item['cover']),
-+    );
-+  }
-+
-+  Future<void> _open(Json item) async {
-+    try {
-+      final services = await ref.read(localCollectionServicesProvider.future);
-+      final ext = await _extension(services);
-+      final source = _sourceOf(ext, item);
-+      final manga = services.sources
-+          .restoreSeries(ext, source, item['title'])
-+          .manga;
-+      if (!mounted) return;
-+      await openLocalSourceManga(context, services, ext, manga);
-+      if (!mounted) return;
-+      ref.invalidate(localLibraryIndexProvider);
-+      if (item['shelf'] != null && !busy)
-+        await _load(item: item, checkPage: true);
-+    } catch (e) {
-+      _message(
-+        e is ShelfError
-+            ? e.message
-+            : 'Не удалось открыть тайтл. Проверьте источник ExManga.',
-+      );
-+    }
-+  }
-+
-+  Future<bool> _confirm(String title, String message, String action) async =>
-+      await showDialog<bool>(
-+        context: context,
-+        builder: (ctx) => AlertDialog(
-+          title: Text(title),
-+          content: Text(message),
-+          actions: [
-+            TextButton(
-+              onPressed: () => Navigator.pop(ctx, false),
-+              child: const Text('Отмена'),
-+            ),
-+            FilledButton(
-+              onPressed: () => Navigator.pop(ctx, true),
-+              child: Text(action),
-+            ),
-+          ],
-+        ),
-+      ) ??
-+      false;
-+
-+  Future<void> _import(List<Json> rows) async {
-+    if (busy || rows.isEmpty) return;
-+    if (!await _confirm(
-+          'Добавить в Kuchie?',
-+          'Выбрано тайтлов: ${rows.length}. Добавятся только отсутствующие. Главы скачиваться не будут.',
-+          'Добавить',
-+        ) ||
-+        !mounted)
-+      return;
-+    setState(() => busy = true);
-+    var added = 0;
-+    try {
-+      final services = await ref.read(localCollectionServicesProvider.future);
-+      final ext = await _extension(services);
-+      final saved = {
-+        for (final x in await services.catalog.list())
-+          if (x.inLibrary) x.id,
-+      };
-+      for (final item in rows) {
-+        final source = _sourceOf(ext, item);
-+        final id = localSourceSeriesId(ext, source.mangaId);
-+        if (!saved.add(id)) continue;
-+        await services.catalog.setInLibrary(
-+          seriesId: id,
-+          title: item['title'],
-+          source: source,
-+          inLibrary: true,
-+        );
-+        added++;
++            : e is TimeoutException
++            ? 'Время ожидания истекло. Повторите синхронизацию.'
++            : 'Не удалось обновить закладки. Сохранённая копия не изменена.';
++        if (error!.contains('Проверьте вход')) snapshot = null;
 +      }
-+      _message('Добавлено в Kuchie: $added');
-+    } catch (e) {
-+      _message(
-+        e is ShelfError ? e.message : 'Импорт прерван. Добавлено: $added',
-+      );
 +    } finally {
-+      if (mounted) {
-+        ref.invalidate(localLibraryIndexProvider);
-+        ref.read(localLibraryActionsProvider).changed?.call();
-+        setState(() => busy = false);
++      if (active()) {
++        busy = false;
++        emit();
 +      }
 +    }
 +  }
++}
+diff --git a/lib/src/features/local_collection/presentation/local_settings.dart b/lib/src/features/local_collection/presentation/local_settings.dart
+index 791494e..6895ce9 100644
+--- a/lib/src/features/local_collection/presentation/local_settings.dart
++++ b/lib/src/features/local_collection/presentation/local_settings.dart
+@@ -1,4 +1,5 @@
+ import 'dart:async';
++import 'remanga_library.dart';
+ import 'dart:io';
+ 
+ import 'package:collection/collection.dart';
+@@ -175,7 +176,15 @@ class _LocalLibrarySettings extends ConsumerWidget {
+           ],
+         ),
+         SettingsGroupHeading(label: context.l10n.display),
+-        SettingsGroupCard(children: libraryDisplayTiles(mode, icons: true)),
++        SettingsGroupCard(children: [
++          ...libraryDisplayTiles(mode, icons: true),
++          SettingsGroupRow(
++            icon: FluentIcons.bookmark_24_regular,
++            title: 'ReManga · Синхронизация',
++            trailing:_chevron,
++            onTap:()=>_push(context,const ReSettings()),
++          ),
++        ]),
+         SettingsGroupHeading(label: localText(context, 'Update', 'Pembaruan')),
+         ListenableBuilder(
+           listenable: preferences.updates,
+diff --git a/lib/src/features/local_collection/presentation/remanga_library.dart b/lib/src/features/local_collection/presentation/remanga_library.dart
+new file mode 100644
+index 0000000..5b7934e
+--- /dev/null
++++ b/lib/src/features/local_collection/presentation/remanga_library.dart
+@@ -0,0 +1,353 @@
++// Mozilla Public License 2.0, https://mozilla.org/MPL/2.0/
++import 'package:flutter/material.dart';
++import 'package:hooks_riverpod/hooks_riverpod.dart';
 +
-+  Future<void> _change(Json item) async {
-+    if (busy || data == null) return;
-+    final result = await showModalBottomSheet<int>(
-+      context: context,
-+      showDragHandle: true,
-+      builder: (ctx) => SafeArea(
-+        child: ListView(
-+          shrinkWrap: true,
-+          children: [
-+            ListTile(
-+              title: Text(
-+                item['title'],
-+                maxLines: 2,
-+                overflow: TextOverflow.ellipsis,
-+              ),
-+              subtitle: const Text('Раздел на ReManga'),
-+            ),
-+            for (final s in data!['shelves'])
-+              ListTile(
-+                leading: Icon(
-+                  item['shelf'] == s['id']
-+                      ? Icons.check_circle
-+                      : Icons.bookmark_border,
-+                ),
-+                title: Text(s['name']),
-+                onTap: () => Navigator.pop(ctx, s['id']),
-+              ),
-+            if (item['shelf'] != null)
-+              ListTile(
-+                leading: const Icon(Icons.delete_outline),
-+                title: const Text('Убрать с ReManga'),
-+                onTap: () => Navigator.pop(ctx, -2),
-+              ),
-+          ],
-+        ),
-+      ),
-+    );
-+    if (!mounted || result == null || result == item['shelf']) return;
-+    if (result == -2 &&
-+        !await _confirm(
-+          'Убрать закладку с сайта?',
-+          '«${item['title']}» останется в локальной библиотеке, если уже добавлена туда.',
-+          'Убрать',
-+        ))
-+      return;
-+    await _load(edit: true, item: item, target: result == -2 ? null : result);
-+  }
++import '../data/local_catalog.dart';
++import '../data/local_library_bridge.dart';
++import '../data/remanga_shelves.dart';
++import '../data/remanga_sync.dart';
 +
++Color translationColor(String name) => switch (name) {
++  'Закончен' => const Color(0xff24b47e),
++  'Продолжается' => const Color(0xff488dff),
++  'Заморожен' => const Color(0xffff9e27),
++  'Нет переводчика' || 'Заброшен' => const Color(0xfff0545c),
++  'Не переводится (лицензировано)' => const Color(0xffa074f7),
++  _ => const Color(0xff9098aa),
++};
++
++class ReOptions extends ConsumerWidget {
++  const ReOptions({super.key});
 +  @override
-+  Widget build(BuildContext context) {
-+    final index = ref.watch(localLibraryIndexProvider).value;
-+    final local = <String, Json>{};
-+    if (index != null) {
-+      for (final series in index.series.values) {
-+        final source = series.source;
-+        if (!series.inLibrary ||
-+            source == null ||
-+            !source.sourceId.endsWith(_source))
-+          continue;
-+        final parts = Uri.tryParse(source.locator)?.pathSegments;
-+        if (parts == null || parts.length != 2 || parts.first != 'manga')
-+          continue;
-+        local[parts.last] = {
-+          'dir': parts.last,
-+          'title': series.title,
-+          'cover': image(source.cover?.toString()),
-+          'kind': 'Kuchie',
-+        };
-+      }
-+    }
-+    final rows = (data?['items'] as List? ?? []).cast<Json>();
-+    final labels = <int, String>{
-+      for (final shelf in data?['shelves'] ?? []) shelf['id']: shelf['name'],
-+    };
-+    final saved = {for (final x in rows) x['dir']: x};
-+    final visible =
-+        (selected == device
-+                ? local.values.map((x) => saved[x['dir']] ?? x)
-+                : rows.where((x) => selected == null || x['shelf'] == selected))
-+            .where((x) => (x['title'] as String).toLowerCase().contains(filter))
-+            .toList();
-+    if (alpha)
-+      visible.sort(
-+        (a, b) => (a['title'] as String).toLowerCase().compareTo(
-+          (b['title'] as String).toLowerCase(),
-+        ),
-+      );
-+    final theme = Theme.of(context);
-+    final time = DateTime.fromMillisecondsSinceEpoch(
-+      number(data?['updated']) ?? 0,
++  Widget build(BuildContext context, WidgetRef ref) {
++    final sync = ref.watch(reSyncProvider);
++    Widget option(String k, String title, bool value) =>
++        SwitchListTile.adaptive(
++          dense: true,
++          title: Text(title),
++          value: value,
++          onChanged: sync.ready ? (on) => sync.setOption(k, on) : null,
++        );
++    return Column(
++      children: [
++        option('progress', 'Прочитано / всего', sync.showProgress),
++        option('translation', 'Цвет статуса перевода', sync.showTranslation),
++        option('shelf', 'Раздел закладок ReManga', sync.showShelf),
++      ],
 +    );
-+    Widget tab(int? key, String name, int n) => Padding(
-+      padding: const EdgeInsets.only(right: 7),
-+      child: ChoiceChip(
-+        label: Text('$name  $n'),
-+        selected: selected == key,
-+        showCheckmark: false,
-+        onSelected: (_) => setState(() => selected = key),
-+      ),
++  }
++}
++
++class ReSettings extends ConsumerWidget {
++  const ReSettings({super.key});
++  @override
++  Widget build(BuildContext context, WidgetRef ref) {
++    final sync = ref.watch(reSyncProvider);
++    final state = sync.snapshot;
++    final time = DateTime.fromMillisecondsSinceEpoch(
++      number(state?.raw['updated']) ?? 0,
 +    );
 +    return Scaffold(
-+      appBar: AppBar(
-+        leading: BackButton(onPressed: widget.back),
-+        title: const Text('Закладки'),
-+        actions: [
-+          IconButton(
-+            tooltip: 'Обновить',
-+            onPressed: busy ? null : () => _load(full: true),
-+            icon: const Icon(Icons.sync),
-+          ),
-+          PopupMenuButton<String>(
-+            onSelected: (v) async {
-+              if (v == 'import') {
-+                await _import(visible);
-+                return;
-+              }
-+              setState(() => alpha = v == 'alpha');
-+            },
-+            itemBuilder: (_) => [
-+              const PopupMenuItem(
-+                value: 'site',
-+                child: Text('Порядок ReManga по разделам'),
++      appBar: AppBar(title: const Text('ReManga')),
++      body: SafeArea(
++        child: ListView(
++          padding: const EdgeInsets.fromLTRB(12, 6, 12, 56),
++          children: [
++            SwitchListTile.adaptive(
++              title: const Text('Синхронизация закладок'),
++              subtitle: const Text(
++                'Разделы сайта появятся в библиотеке. Скачанные главы и свои категории сохранятся.',
 +              ),
-+              const PopupMenuItem(value: 'alpha', child: Text('По названию')),
-+              PopupMenuItem(
-+                value: 'import',
-+                enabled: !busy && selected != device && visible.isNotEmpty,
-+                child: const Text('Добавить показанные в Kuchie'),
++              value: sync.enabled,
++              onChanged: sync.ready
++                  ? (v) => sync.setOption('library', v)
++                  : null,
++            ),
++            if (sync.enabled) ...[
++              if (sync.busy) const LinearProgressIndicator(),
++              ListTile(
++                title: Text(
++                  sync.busy
++                      ? 'Получено: ${sync.loaded}'
++                      : 'Закладки: ${state?.rows.length ?? 0}',
++                ),
++                subtitle: Text(
++                  sync.error ??
++                      (state == null
++                          ? 'Используется вход через WebView ReManga'
++                          : 'Проверено ${time.day}.${time.month} в ${TimeOfDay.fromDateTime(time).format(context)}'),
++                ),
++                trailing: sync.busy
++                    ? TextButton(
++                        onPressed: sync.cancel,
++                        child: const Text('Стоп'),
++                      )
++                    : IconButton(
++                        tooltip: 'Синхронизировать',
++                        onPressed: () => sync.refresh(full: true),
++                        icon: const Icon(Icons.sync),
++                      ),
++              ),
++              if (state != null)
++                for (final e in state.names.entries)
++                  ListTile(
++                    dense: true,
++                    title: Text(e.value),
++                    trailing: Text(
++                      '${state.rows.values.where((x) => x['shelf'] == e.key).length}',
++                    ),
++                  ),
++              const Padding(
++                padding: EdgeInsets.all(14),
++                child: Text(
++                  'Автопроверка каждые 6 часов. Кнопка обновления сверяет весь список. Нажмите на раздел под обложкой, чтобы изменить закладку на сайте.',
++                ),
 +              ),
 +            ],
++            const Divider(),
++            const ReOptions(),
++            const Divider(),
++            for (final name in [
++              'Продолжается',
++              'Закончен',
++              'Заморожен',
++              'Нет переводчика',
++              'Не переводится (лицензировано)',
++              'Нет данных',
++            ])
++              ListTile(
++                dense: true,
++                leading: Icon(
++                  Icons.circle,
++                  color: translationColor(name),
++                  size: 14,
++                ),
++                title: Text(name),
++              ),
++          ],
++        ),
++      ),
++    );
++  }
++}
++
++Future<void> changeReShelf(
++  BuildContext context,
++  ReSync sync,
++  LocalSeries book,
++  Json? row,
++) async {
++  final snap = sync.snapshot;
++  final dir = reDir(book);
++  if (snap == null || dir == null || sync.busy) return;
++  final current = row?['shelf'];
++  final result = await showModalBottomSheet<int>(
++    context: context,
++    showDragHandle: true,
++    builder: (ctx) => SafeArea(
++      child: ListView(
++        shrinkWrap: true,
++        children: [
++          ListTile(
++            title: Text(
++              book.title,
++              maxLines: 2,
++              overflow: TextOverflow.ellipsis,
++            ),
++            subtitle: const Text('Раздел на ReManga'),
++          ),
++          for (final e in snap.names.entries)
++            ListTile(
++              leading: Icon(
++                current == e.key ? Icons.check_circle : Icons.bookmark_border,
++              ),
++              title: Text(e.value),
++              onTap: () => Navigator.pop(ctx, e.key),
++            ),
++          if (current != null)
++            ListTile(
++              leading: const Icon(Icons.delete_outline),
++              title: const Text('Убрать с ReManga'),
++              onTap: () => Navigator.pop(ctx, -2),
++            ),
++        ],
++      ),
++    ),
++  );
++  if (!context.mounted ||
++      result == null ||
++      current == result ||
++      snap != sync.snapshot)
++    return;
++  if (result == -2) {
++    final yes = await showDialog<bool>(
++      context: context,
++      builder: (ctx) => AlertDialog(
++        title: const Text('Убрать закладку с сайта?'),
++        content: const Text('Скачанные главы останутся на устройстве.'),
++        actions: [
++          TextButton(
++            onPressed: () => Navigator.pop(ctx, false),
++            child: const Text('Отмена'),
++          ),
++          TextButton(
++            onPressed: () => Navigator.pop(ctx, true),
++            child: const Text('Убрать'),
 +          ),
 +        ],
 +      ),
-+      body: SafeArea(
-+        top: false,
++    );
++    if (yes != true || !context.mounted || snap != sync.snapshot) return;
++  }
++  if (sync.busy) return;
++  await sync.refresh(
++    change:
++        row ??
++        {
++          'dir': dir,
++          'title': book.title,
++          'cover': book.source?.cover?.toString(),
++        },
++    target: result < 0 ? null : result,
++  );
++  if (context.mounted)
++    ScaffoldMessenger.of(
++      context,
++    ).showSnackBar(SnackBar(content: Text(sync.error ?? 'Закладки обновлены')));
++}
++
++class ReCaption extends ConsumerWidget {
++  const ReCaption({
++    super.key,
++    required this.id,
++    required this.title,
++    required this.open,
++    required this.height,
++  });
++  final int id;
++  final String title;
++  final VoidCallback open;
++  final double height;
++
++  @override
++  Widget build(BuildContext context, WidgetRef ref) {
++    final sync = ref.watch(reSyncProvider);
++    final index = ref.watch(localLibraryIndexProvider).value;
++    final book = index?.series[id];
++    final row = sync.snapshot?.of(book);
++    if (book != null &&
++        (row == null || row['total'] == null || row['read'] == null))
++      sync.prefill(book);
++    final local = sync.counts[book?.id];
++    final total = number(row?['total']) ?? local?.$2;
++    final read = number(row?['read']) ?? local?.$1;
++    final name = sync.snapshot?.names[row?['shelf']];
++    final translation = label(row?['translation']);
++    final kind = [
++      if (label(row?['kind']).isNotEmpty) row?['kind'],
++      if (row?['year'] != null) row?['year'],
++    ].join(' ');
++    final canEdit =
++        book != null && reDir(book) != null && sync.snapshot != null;
++    final theme = Theme.of(context);
++    final small = TextStyle(
++      fontSize: 11,
++      height: 1.15,
++      color: theme.colorScheme.onSurfaceVariant,
++    );
++    return SizedBox(
++      height: height,
++      child: InkWell(
++        onTap: open,
 +        child: Column(
++          crossAxisAlignment: CrossAxisAlignment.stretch,
 +          children: [
-+            Padding(
-+              padding: const EdgeInsets.fromLTRB(12, 4, 12, 6),
-+              child: TextField(
-+                onChanged: (v) =>
-+                    setState(() => filter = v.trim().toLowerCase()),
-+                decoration: InputDecoration(
-+                  isDense: true,
-+                  filled: true,
-+                  hintText: 'Поиск в закладках',
-+                  prefixIcon: const Icon(Icons.search),
-+                  border: OutlineInputBorder(
-+                    borderRadius: BorderRadius.circular(20),
-+                    borderSide: BorderSide.none,
++            const SizedBox(height: 3),
++            Row(
++              children: [
++                Expanded(
++                  child: Text(
++                    kind,
++                    maxLines: 1,
++                    overflow: TextOverflow.ellipsis,
++                    style: small,
++                  ),
++                ),
++                if (sync.showTranslation && reDir(book) != null)
++                  GestureDetector(
++                    onTap: () {
++                      final messenger = ScaffoldMessenger.of(context);
++                      messenger.hideCurrentSnackBar();
++                      messenger.showSnackBar(
++                        SnackBar(
++                          content: Text(
++                            'Перевод: ${translation.isEmpty ? 'нет данных' : translation}',
++                          ),
++                          duration: const Duration(seconds: 2),
++                        ),
++                      );
++                    },
++                    child: Tooltip(
++                      message:
++                          'Перевод: ${translation.isEmpty ? 'нет данных' : translation}',
++                      child: Padding(
++                        padding: const EdgeInsets.symmetric(
++                          horizontal: 4,
++                          vertical: 3,
++                        ),
++                        child: Icon(
++                          Icons.circle,
++                          size: 10,
++                          color: translationColor(translation),
++                        ),
++                      ),
++                    ),
++                  ),
++                if (sync.showProgress)
++                  Flexible(
++                    fit: FlexFit.loose,
++                    child: FittedBox(
++                      fit: BoxFit.scaleDown,
++                      child: Text(
++                        '${read ?? '–'}/${total ?? '–'}',
++                        style: small.copyWith(fontWeight: FontWeight.w600),
++                      ),
++                    ),
++                  ),
++              ],
++            ),
++            if (sync.showShelf && canEdit)
++              GestureDetector(
++                behavior: HitTestBehavior.opaque,
++                onTap: () => changeReShelf(context, sync, book, row),
++                child: Padding(
++                  padding: const EdgeInsets.symmetric(vertical: 2),
++                  child: Text(
++                    '${name ?? 'В закладки'}  ▾',
++                    maxLines: 1,
++                    overflow: TextOverflow.ellipsis,
++                    style: small.copyWith(
++                      color: theme.colorScheme.onSurface,
++                      fontWeight: FontWeight.w600,
++                    ),
 +                  ),
 +                ),
 +              ),
-+            ),
-+            SingleChildScrollView(
-+              scrollDirection: Axis.horizontal,
-+              padding: const EdgeInsets.symmetric(horizontal: 12),
-+              child: Row(
-+                children: [
-+                  tab(null, 'Все', rows.length),
-+                  for (final e in labels.entries)
-+                    tab(
-+                      e.key,
-+                      e.value,
-+                      rows.where((x) => x['shelf'] == e.key).length,
-+                    ),
-+                  tab(device, 'В Kuchie', local.length),
-+                ],
-+              ),
-+            ),
-+            if (busy) const LinearProgressIndicator(minHeight: 2),
-+            Padding(
-+              padding: const EdgeInsets.fromLTRB(12, 5, 12, 8),
-+              child: Text(
-+                error ??
-+                    (busy
-+                        ? 'Синхронизация ReManga${loaded > 0 ? ' · $loaded' : ''}'
-+                        : data == null
-+                        ? 'ReManga'
-+                        : '${time.day}.${time.month.toString().padLeft(2, '0')} · ${TimeOfDay.fromDateTime(time).format(context)}   Удерживайте обложку для смены раздела'),
-+                style: theme.textTheme.bodySmall?.copyWith(
-+                  color: error == null
-+                      ? theme.colorScheme.onSurfaceVariant
-+                      : theme.colorScheme.error,
-+                ),
-+              ),
-+            ),
 +            Expanded(
-+              child: RefreshIndicator(
-+                onRefresh: () => _load(full: true),
-+                child: LayoutBuilder(
-+                  builder: (_, box) {
-+                    if (visible.isEmpty)
-+                      return ListView(
-+                        physics: const AlwaysScrollableScrollPhysics(),
-+                        children: [
-+                          if (!busy)
-+                            Padding(
-+                              padding: const EdgeInsets.all(28),
-+                              child: Center(
-+                                child: Text(
-+                                  error == null
-+                                      ? 'Нет тайтлов'
-+                                      : 'Потяните вниз для повтора',
-+                                ),
-+                              ),
-+                            ),
-+                        ],
-+                      );
-+                    final columns = (box.maxWidth / 125)
-+                        .round()
-+                        .clamp(2, 7)
-+                        .toInt();
-+                    final width =
-+                        (box.maxWidth - 24 - 10 * (columns - 1)) / columns;
-+                    return GridView.builder(
-+                      key: PageStorageKey('re-$selected-$filter-$alpha'),
-+                      physics: const AlwaysScrollableScrollPhysics(),
-+                      padding: const EdgeInsets.fromLTRB(12, 2, 12, 100),
-+                      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-+                        crossAxisCount: columns,
-+                        crossAxisSpacing: 10,
-+                        mainAxisSpacing: 12,
-+                        mainAxisExtent:
-+                            width * 1.44 +
-+                            MediaQuery.textScalerOf(context).scale(13) * 4.3 +
-+                            10,
-+                      ),
-+                      itemCount: visible.length,
-+                      itemBuilder: (context, i) {
-+                        final x = visible[i];
-+                        final name = labels[x['shelf']] ?? 'Без закладки';
-+                        final read = x['read'] ?? '–',
-+                            total = x['total'] ?? '–';
-+                        final info = [
-+                          if (label(x['kind']).isNotEmpty) x['kind'],
-+                          if (x['year'] != null) x['year'],
-+                        ].join(' ');
-+                        final status = label(x['status']);
-+                        final color = status.startsWith('Заверш')
-+                            ? Colors.green
-+                            : status.startsWith('Приост')
-+                            ? Colors.orange
-+                            : theme.colorScheme.primary;
-+                        return InkWell(
-+                          onTap: () => _open(x),
-+                          onLongPress: () => _change(x),
-+                          child: Column(
-+                            crossAxisAlignment: CrossAxisAlignment.start,
-+                            children: [
-+                              ClipRRect(
-+                                borderRadius: BorderRadius.circular(12),
-+                                child: SizedBox(
-+                                  width: width,
-+                                  height: width * 1.44,
-+                                  child: Stack(
-+                                    fit: StackFit.expand,
-+                                    children: [
-+                                      ColoredBox(
-+                                        color: theme
-+                                            .colorScheme
-+                                            .surfaceContainerHighest,
-+                                        child: x['cover'] == null
-+                                            ? const Icon(Icons.menu_book)
-+                                            : CachedNetworkImage(
-+                                                imageUrl: x['cover'],
-+                                                fit: BoxFit.cover,
-+                                                memCacheWidth: 440,
-+                                                httpHeaders: const {
-+                                                  'Referer':
-+                                                      'https://remanga.org/',
-+                                                },
-+                                                errorWidget: (_, _, _) =>
-+                                                    const Icon(Icons.menu_book),
-+                                              ),
-+                                      ),
-+                                      Positioned(
-+                                        left: 5,
-+                                        right: 5,
-+                                        bottom: 5,
-+                                        child: GestureDetector(
-+                                          onTap: () => _change(x),
-+                                          child: Container(
-+                                            padding: const EdgeInsets.symmetric(
-+                                              horizontal: 5,
-+                                              vertical: 3,
-+                                            ),
-+                                            decoration: BoxDecoration(
-+                                              color: Colors.black.withValues(
-+                                                alpha: .76,
-+                                              ),
-+                                              borderRadius:
-+                                                  BorderRadius.circular(7),
-+                                            ),
-+                                            child: Row(
-+                                              children: [
-+                                                if (local.containsKey(x['dir']))
-+                                                  const Icon(
-+                                                    Icons.check,
-+                                                    size: 13,
-+                                                    color:
-+                                                        Colors.lightGreenAccent,
-+                                                  ),
-+                                                Expanded(
-+                                                  child: Text(
-+                                                    name,
-+                                                    maxLines: 1,
-+                                                    overflow:
-+                                                        TextOverflow.ellipsis,
-+                                                    style: const TextStyle(
-+                                                      color: Colors.white,
-+                                                      fontSize: 11,
-+                                                    ),
-+                                                  ),
-+                                                ),
-+                                                const Icon(
-+                                                  Icons.expand_more,
-+                                                  size: 13,
-+                                                  color: Colors.white,
-+                                                ),
-+                                              ],
-+                                            ),
-+                                          ),
-+                                        ),
-+                                      ),
-+                                    ],
-+                                  ),
-+                                ),
-+                              ),
-+                              const SizedBox(height: 5),
-+                              Row(
-+                                children: [
-+                                  Expanded(
-+                                    child: Text(
-+                                      info,
-+                                      overflow: TextOverflow.ellipsis,
-+                                      maxLines: 1,
-+                                      style: const TextStyle(fontSize: 10.5),
-+                                    ),
-+                                  ),
-+                                  if (status.isNotEmpty)
-+                                    Tooltip(
-+                                      message: status,
-+                                      child: Icon(
-+                                        Icons.circle,
-+                                        size: 7,
-+                                        color: color,
-+                                      ),
-+                                    ),
-+                                  const SizedBox(width: 3),
-+                                  Text(
-+                                    '$read/$total',
-+                                    style: const TextStyle(
-+                                      fontSize: 11,
-+                                      fontWeight: FontWeight.w600,
-+                                    ),
-+                                  ),
-+                                ],
-+                              ),
-+                              Text(
-+                                x['title'],
-+                                maxLines: 2,
-+                                overflow: TextOverflow.ellipsis,
-+                                style: const TextStyle(
-+                                  fontSize: 13,
-+                                  height: 1.2,
-+                                  fontWeight: FontWeight.w600,
-+                                ),
-+                              ),
-+                            ],
-+                          ),
-+                        );
-+                      },
-+                    );
-+                  },
++              child: Text(
++                title,
++                maxLines: 2,
++                overflow: TextOverflow.ellipsis,
++                style: const TextStyle(
++                  fontSize: 13,
++                  height: 1.18,
++                  fontWeight: FontWeight.w600,
 +                ),
 +              ),
 +            ),
@@ -1113,12 +1360,133 @@ index 0000000..4147ab1
 +    );
 +  }
 +}
+diff --git a/lib/src/features/settings/presentation/library/widgets/library_display/library_display_settings.dart b/lib/src/features/settings/presentation/library/widgets/library_display/library_display_settings.dart
+index 45acf60..cd47cf6 100644
+--- a/lib/src/features/settings/presentation/library/widgets/library_display/library_display_settings.dart
++++ b/lib/src/features/settings/presentation/library/widgets/library_display/library_display_settings.dart
+@@ -24,6 +24,8 @@ import '../../../../../../widgets/manga_cover/providers/manga_cover_providers.da
+ import '../../../../../../widgets/manga_cover/widgets/manga_badges.dart';
+ import '../../../../../library/presentation/library/controller/library_controller.dart';
+ import '../../../../../local_collection/presentation/local_ui.dart';
++import '../../../../../local_collection/presentation/remanga_library.dart';
++import '../../../../../library/presentation/library/widgets/library_manga_badges.dart' show BadgeLayoutList;
+ import '../../../../../security/security_settings_screen.dart';
+ import '../../../../search/settings_search_registry.dart';
+ import '../../../../widgets/settings_group_card/settings_group_card.dart';
+@@ -566,7 +568,11 @@ class _BadgesPage extends ConsumerWidget {
+             ),
+           ),
+         ),
+-        const SizedBox(height: 26),
++        const SizedBox(height: 12),
++        const ReOptions(),
++        const Padding(padding:EdgeInsets.all(14),child:Text('Перетаскивайте строки за ручку. Стрелка меняет сторону на обложке.')),
++        const BadgeLayoutList(),
++        const SizedBox(height: 12),
+         SettingsGroupCard(
+           children: [
+             CompactSwitchListTile(
+diff --git a/lib/src/widgets/manga_cover/grid/cover_grid_columns.dart b/lib/src/widgets/manga_cover/grid/cover_grid_columns.dart
+index 7adaaf2..b62c236 100644
+--- a/lib/src/widgets/manga_cover/grid/cover_grid_columns.dart
++++ b/lib/src/widgets/manga_cover/grid/cover_grid_columns.dart
+@@ -17,11 +17,11 @@ int iosAutoColumns(double width) => max(2, (width / 190).floor());
+ /// The most Items per row the setting offers.
+ const kMaxCoverGridColumns = 10;
+ 
+-/// Items per row until the reader changes it: 2 upright and 5 sideways on a
++/// Items per row until the reader changes it: 3 upright and 5 sideways on a
+ /// phone; on a tablet or a window, as many 190-wide cards as fit.
+ int defaultCoverGridColumns(BuildContext context, {required bool landscape}) {
+   final size = MediaQuery.sizeOf(context);
+-  if (size.shortestSide < 600) return landscape ? 5 : 2;
++  if (size.shortestSide < 600) return landscape ? 5 : 3;
+   return iosAutoColumns(landscape ? size.longestSide : size.shortestSide);
+ }
+ 
+diff --git a/lib/src/widgets/manga_cover/widgets/manga_badges.dart b/lib/src/widgets/manga_cover/widgets/manga_badges.dart
+index 60d3099..ae6a80d 100644
+--- a/lib/src/widgets/manga_cover/widgets/manga_badges.dart
++++ b/lib/src/widgets/manga_cover/widgets/manga_badges.dart
+@@ -15,6 +15,8 @@ import '../../../features/library/presentation/library/controller/source_groups.
+ import '../../../features/manga_book/domain/manga/manga_model.dart';
+ import '../../../features/manga_book/domain/manga/source_group.dart';
+ import '../../../features/offline/data/offline_download_providers.dart';
++import '../../../features/local_collection/data/local_library_bridge.dart';
++import '../../../features/local_collection/data/remanga_sync.dart';
+ import '../../../utils/extensions/custom_extensions.dart';
+ import '../../../utils/misc/language_flag.dart';
+ import '../../../utils/motion/reduce_motion.dart';
+@@ -105,6 +107,10 @@ class MangaBadgesRow extends ConsumerWidget {
+       );
+     }
+ 
++    final localLibrary=ref.watch(localLibraryActiveProvider);
++    final book=localLibrary?ref.watch(localLibraryIndexProvider.select((index)=>index.value?.series[manga.id])):null;
++    final online=book==null?null:ref.watch(reSyncProvider.select((s)=>s.snapshot?.of(book)?['read']==null?s.counts[book.id]:null));
++    final remaining=online==null?manga.user.unreadCount.getValueOnNullOrNegative():online.$2-online.$1;
+     final layout = ref.watch(libraryBadgeLayoutProvider);
+     final unreadMode =
+         ref.watch(unreadBadgeStyleProvider) ?? UnreadBadgeMode.count;
+@@ -135,23 +141,23 @@ class MangaBadgesRow extends ConsumerWidget {
+     _Segment? segmentFor(LibraryBadge badge) {
+       switch (badge) {
+         case LibraryBadge.sources:
+-          return sources == null
+-              ? null
+-              : _sourcesSegment(sources, scheme, height);
++          if(!ref.watch(sourcesBadgeProvider).ifNull())return null;
++          if(sources==null&&!localLibrary)return null;
++          return _sourcesSegment(sources??1, scheme, height);
+         case LibraryBadge.unread:
+           if (!unreadMode.isVisible ||
+-              !manga.user.unreadCount.isGreaterThan(0)) {
++              ((!localLibrary||unreadMode==UnreadBadgeMode.dot)&&remaining<=0)) {
+             return null;
+           }
+           return unreadMode == UnreadBadgeMode.dot
+               ? _plainSegment(scheme.primary, height)
+               : _textSegment(
+-                  '${manga.user.unreadCount.getValueOnNullOrNegative()}',
++                  '${remaining<0?0:remaining}',
+                   scheme.primary,
+                   scheme.onPrimary,
+                 );
+         case LibraryBadge.downloaded:
+-          if (!downloadedBadge || !manga.user.downloadCount.isGreaterThan(0)) {
++          if (!downloadedBadge || (!localLibrary&&!manga.user.downloadCount.isGreaterThan(0))) {
+             return null;
+           }
+           return _textSegment(
+@@ -243,16 +249,19 @@ class MangaBadgesRow extends ConsumerWidget {
+               ],
+             );
+           }
+-          // Cap each cluster at half the cover width so clipping handles narrow cells.
++          if(left.isEmpty||right.isEmpty){
++            return Align(alignment:left.isNotEmpty?Alignment.topLeft:Alignment.topRight,
++                child:FittedBox(fit:BoxFit.scaleDown,child:left.isNotEmpty?leftStrip:rightStrip));
++          }
+           return Row(
+             mainAxisAlignment: MainAxisAlignment.spaceBetween,
+             textDirection: _kPhysical,
+             children: [
+               Flexible(
+-                child: left.isEmpty ? const SizedBox.shrink() : leftStrip,
++                child: FittedBox(fit:BoxFit.scaleDown,child:leftStrip),
+               ),
+               Flexible(
+-                child: right.isEmpty ? const SizedBox.shrink() : rightStrip,
++                child: FittedBox(fit:BoxFit.scaleDown,child:rightStrip),
+               ),
+             ],
+           );
 diff --git a/tool/check_shelves.dart b/tool/check_shelves.dart
 new file mode 100644
-index 0000000..f3bad8c
+index 0000000..587a6f1
 --- /dev/null
 +++ b/tool/check_shelves.dart
-@@ -0,0 +1,117 @@
+@@ -0,0 +1,144 @@
 +import 'dart:io';
 +
 +import '../lib/src/features/local_collection/data/remanga_shelves.dart';
@@ -1128,6 +1496,33 @@ index 0000000..f3bad8c
 +}
 +
 +Future<void> main() async {
++  final statuses = [
++    'Закончен',
++    'Продолжается',
++    'Заморожен',
++    'Нет переводчика',
++    'Не переводится (лицензировано)',
++  ];
++  for (var i = 1; i <= 5; i++) {
++    final row = card(
++      {
++        'title': {
++          'id': 11,
++          'dir': 'series',
++          'status': {'name': 'Оригинал'},
++          'translate_status': {'id': i},
++        },
++      },
++      1,
++      1,
++    );
++    expect(
++      row['translation'] == statuses[i - 1] && row['status'] == 'Оригинал',
++      'independent translation $i',
++    );
++  }
++  expect(translationName(null) == '' && translationName(99) == '', 'unknown');
++  expect(reKey('<17.06.2026>tutorial') == 'tutorial', 'dated slug');
 +  final temp = await Directory.systemTemp.createTemp();
 +  try {
 +    int pages = 0, writes = 0, count = 2;
