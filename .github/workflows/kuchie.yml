@@ -59,6 +59,20 @@ jobs:
           flutter=$(jq -er .flutter .fvmrc)
           [[ "$flutter" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           echo "flutter=$flutter" >> "$GITHUB_OUTPUT"
+      - uses: subosito/flutter-action@v2
+        if: steps.plan.outputs.build == 'true'
+        with:
+          channel: stable
+          flutter-version: ${{ steps.verify.outputs.flutter }}
+          cache: true
+      - name: Test ReManga screens and badge gestures before allocating macOS
+        if: steps.plan.outputs.build == 'true'
+        working-directory: app
+        run: |
+          git apply ../extension/kuchie/*.patch
+          tool/bootstrap
+          dart tool/check_shelves.dart
+          flutter test --no-pub --reporter expanded test/remanga_ui_test.dart
   build:
     needs: check
     if: needs.check.outputs.build == 'true'
@@ -109,7 +123,6 @@ jobs:
           tool/bootstrap
           dart tool/check_remanga.dart
           dart tool/check_shelves.dart
-          flutter test --no-pub test/remanga_ui_test.dart
       - name: Verify archives and prepare runtime
         working-directory: app
         run: ios/MihonRuntime/prepare.sh
