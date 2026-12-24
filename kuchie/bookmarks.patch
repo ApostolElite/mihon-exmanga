@@ -1,3 +1,25 @@
+diff --git a/lib/main.dart b/lib/main.dart
+index c1918bc..ab94563 100644
+--- a/lib/main.dart
++++ b/lib/main.dart
+@@ -440,7 +440,8 @@ Future<void> _setUpCrashReporting() async {
+     _logCrash(error, stack);
+     return true;
+   };
+-  ErrorWidget.builder = (details) => AppErrorApp(
++  ErrorWidget.builder = (details) => DiagnosticPanel(
++    trace: details.stack?.toString(),
+     message: redactTokens(details.exceptionAsString()),
+     logPath: _crashLogPath,
+   );
+@@ -464,6 +465,7 @@ void _onFatalError(Object error, StackTrace stack) {
+     runApp(
+       AppErrorApp(
+         message: redactTokens(error.toString()),
++        trace: stack.toString(),
+         logPath: _crashLogPath,
+       ),
+     );
 diff --git a/lib/src/features/library/presentation/library/widgets/library_manga_grid_view.dart b/lib/src/features/library/presentation/library/widgets/library_manga_grid_view.dart
 index 4a86775..fe608e8 100644
 --- a/lib/src/features/library/presentation/library/widgets/library_manga_grid_view.dart
@@ -544,10 +566,10 @@ index 0000000..461861c
 +    dir.replaceFirst(RegExp(r'^<\d{2}\.\d{2}\.\d{4}>'), '');
 diff --git a/lib/src/features/local_collection/data/remanga_sync.dart b/lib/src/features/local_collection/data/remanga_sync.dart
 new file mode 100644
-index 0000000..4571eed
+index 0000000..9557b0c
 --- /dev/null
 +++ b/lib/src/features/local_collection/data/remanga_sync.dart
-@@ -0,0 +1,511 @@
+@@ -0,0 +1,522 @@
 +// Mozilla Public License 2.0, https://mozilla.org/MPL/2.0/
 +import 'dart:async';
 +import 'dart:convert';
@@ -674,6 +696,15 @@ index 0000000..4571eed
 +  final Future<LocalCollectionServices> Function() services;
 +  late final prefs = SharedPreferencesAsync();
 +  Set<String> bottomBadges = const {};
++  Future<void> persist(Future<void> Function() save) async {
++    try {
++      await save();
++    } catch (_) {
++      error = 'Не удалось сохранить настройки на устройстве.';
++      emit();
++    }
++  }
++
 +  void setBottom(String id, bool bottom) {
 +    if (!ready || bottomBadges.contains(id) == bottom) return;
 +    bottomBadges = Set.of(bottomBadges);
@@ -683,7 +714,9 @@ index 0000000..4571eed
 +      bottomBadges.remove(id);
 +    }
 +    emit();
-+    unawaited(prefs.setStringList('re.bottom', bottomBadges.toList()));
++    unawaited(
++      persist(() => prefs.setStringList('re.bottom', bottomBadges.toList())),
++    );
 +  }
 +
 +  bool enabled = false,
@@ -759,7 +792,7 @@ index 0000000..4571eed
 +        error = null;
 +      }
 +    }
-+    unawaited(prefs.setBool('re.$key', on));
++    unawaited(persist(() => prefs.setBool('re.$key', on)));
 +    emit();
 +    if (key == 'library' && on) unawaited(refresh());
 +  }
@@ -1060,16 +1093,17 @@ index 0000000..4571eed
 +  }
 +}
 diff --git a/lib/src/features/local_collection/presentation/local_settings.dart b/lib/src/features/local_collection/presentation/local_settings.dart
-index 791494e..6895ce9 100644
+index 791494e..815e0f1 100644
 --- a/lib/src/features/local_collection/presentation/local_settings.dart
 +++ b/lib/src/features/local_collection/presentation/local_settings.dart
-@@ -1,4 +1,5 @@
+@@ -1,4 +1,6 @@
  import 'dart:async';
 +import 'remanga_library.dart';
++import '../../../widgets/app_error_app.dart';
  import 'dart:io';
  
  import 'package:collection/collection.dart';
-@@ -175,7 +176,15 @@ class _LocalLibrarySettings extends ConsumerWidget {
+@@ -175,7 +177,21 @@ class _LocalLibrarySettings extends ConsumerWidget {
            ],
          ),
          SettingsGroupHeading(label: context.l10n.display),
@@ -1081,6 +1115,12 @@ index 791494e..6895ce9 100644
 +            title: 'ReManga · Синхронизация',
 +            trailing:_chevron,
 +            onTap:()=>_push(context,const ReSettings()),
++          ),
++          SettingsGroupRow(
++            icon: FluentIcons.info_24_regular,
++            title: 'Журнал ошибок · $diagnosticsVersion',
++            trailing:_chevron,
++            onTap:()=>_push(context,const LogPage()),
 +          ),
 +        ]),
          SettingsGroupHeading(label: localText(context, 'Update', 'Pembaruan')),
@@ -1583,6 +1623,290 @@ index 45acf60..e717252 100644
          SettingsGroupCard(
            children: [
              CompactSwitchListTile(
+diff --git a/lib/src/widgets/app_error_app.dart b/lib/src/widgets/app_error_app.dart
+index dee17ec..91eaf45 100644
+--- a/lib/src/widgets/app_error_app.dart
++++ b/lib/src/widgets/app_error_app.dart
+@@ -4,84 +4,214 @@
+ // License, v. 2.0. If a copy of the MPL was not distributed with this
+ // file, You can obtain one at http://mozilla.org/MPL/2.0/.
+ 
+-import 'package:fluentui_system_icons/fluentui_system_icons.dart';
++import 'dart:convert';
++
+ import 'package:flutter/services.dart';
+ import 'package:material_ui/material_ui.dart';
++import 'package:share_plus/share_plus.dart';
++
++import '../utils/crash/crash_log.dart';
++import '../utils/crash/redact_tokens.dart';
++
++const diagnosticsVersion = String.fromEnvironment(
++  'KUCHIE_FORK_VERSION',
++  defaultValue: 'dev',
++);
+ 
+-import '../utils/crash/copy_crash_log.dart';
+-import '../utils/motion/reduce_motion.dart';
+-import 'kuchie_character_motion.dart';
++String safeReport(String text) => redactTokens(text)
++    .replaceAll(RegExp(r'\x1B\[[0-9;]*m'), '')
++    .replaceAll(
++      RegExp(
++        r'(?:authorization|(?:set-)?cookie|auth(?:%3a|:)token|bearer\s+|password|access_token|refresh_token)[^\r\n]*',
++        caseSensitive: false,
++      ),
++      '[скрыто]',
++    )
++    .replaceAll(RegExp(r'https?://[^\s]+', caseSensitive: false), '[ссылка]')
++    .replaceAll(
++      RegExp(r'/var/mobile/Containers/[^\s]+', caseSensitive: false),
++      '[путь]',
++    );
++
++String shortReport(String message, String? trace) {
++  final lines = (trace ?? '').split('\n');
++  final frames = lines.take(5).toList();
++  for (final line
++      in lines.skip(5).where((s) => s.contains('package:kuchie/')).take(3)) {
++    frames.add(line);
++  }
++  final report = safeReport(
++    ['Kuchie $diagnosticsVersion', message, ...frames].join('\n'),
++  );
++  return report.length > 2600 ? report.substring(0, 2600) : report;
++}
+ 
+-/// Self-contained startup fallback; must render before app dependencies are ready.
+ class AppErrorApp extends StatelessWidget {
+-  const AppErrorApp({super.key, required this.message, this.logPath});
++  const AppErrorApp({
++    super.key,
++    required this.message,
++    this.logPath,
++    this.trace,
++  });
++  final String message;
++  final String? logPath, trace;
++  @override
++  Widget build(BuildContext context) => MaterialApp(
++    debugShowCheckedModeBanner: false,
++    darkTheme: ThemeData.dark(),
++    home: Scaffold(
++      body: SafeArea(
++        child: Center(
++          child: DiagnosticPanel(
++            message: message,
++            trace: trace,
++            logPath: logPath,
++          ),
++        ),
++      ),
++    ),
++  );
++}
++
++class LogPage extends StatelessWidget {
++  const LogPage({super.key});
++  @override
++  Widget build(BuildContext context) => Scaffold(
++    appBar: AppBar(title: const Text('Журнал ошибок')),
++    body: SafeArea(
++      child: FutureBuilder<String?>(
++        future: initCrashLog(),
++        builder: (context, snapshot) {
++          if (snapshot.connectionState != ConnectionState.done)
++            return const Center(child: CircularProgressIndicator());
++          final log = readCrashLog(snapshot.data) ?? '';
++          final index = log.lastIndexOf('\n#0 ');
++          final start = index < 0 ? -1 : log.lastIndexOf('\n', index - 1);
++          final last = index < 0
++              ? ''
++              : log.substring(start + 1).split('\n\n').first;
++          return DiagnosticPanel(
++            message: last.isEmpty
++                ? 'Записей об ошибках нет'
++                : last.split('\n').first,
++            trace: last.split('\n').skip(1).join('\n'),
++            logPath: snapshot.data,
++          );
++        },
++      ),
++    ),
++  );
++}
+ 
++/// Embedded errors are often children of a sliver with unbounded height.
++/// Keep the fallback small and never install another app or navigator there.
++class DiagnosticPanel extends StatefulWidget {
++  const DiagnosticPanel({
++    super.key,
++    required this.message,
++    this.trace,
++    this.logPath,
++  });
+   final String message;
+-  final String? logPath;
++  final String? trace, logPath;
++  @override
++  State<DiagnosticPanel> createState() => _DiagnosticPanelState();
++}
++
++class _DiagnosticPanelState extends State<DiagnosticPanel> {
++  String feedback = '';
++  String get report => shortReport(widget.message, widget.trace);
++  void note(String value) {
++    if (mounted) setState(() => feedback = value);
++  }
++
++  Future<void> copy() async {
++    try {
++      await Clipboard.setData(ClipboardData(text: report))
++          .timeout(const Duration(seconds: 3));
++      note('Отчёт скопирован');
++    } catch (_) {
++      note('Не удалось скопировать. Выделите текст или сохраните файл.');
++    }
++  }
++
++  Future<void> export() async {
++    try {
++      final obj = context.findRenderObject();
++      final origin = obj is RenderBox && obj.hasSize
++          ? obj.localToGlobal(Offset.zero) & obj.size
++          : null;
++      final log = readCrashLog(widget.logPath);
++      final content = log == null ? report : '$report\n\n${safeReport(log)}';
++      final file = XFile.fromData(
++        utf8.encode(content),
++        mimeType: 'text/plain',
++        name: 'Kuchie-log.txt',
++      );
++      await SharePlus.instance.share(
++        ShareParams(
++          files: [file],
++          fileNameOverrides: ['Kuchie-log.txt'],
++          sharePositionOrigin: origin,
++        ),
++      );
++    } catch (_) {
++      note('Не удалось открыть меню. Выделите текст отчёта.');
++    }
++  }
+ 
+   @override
+-  Widget build(BuildContext context) {
+-    return MaterialApp(
+-      debugShowCheckedModeBanner: false,
+-      home: Scaffold(
+-        body: SafeArea(
+-          child: Builder(
+-            builder: (context) => Center(
+-              child: SingleChildScrollView(
+-                padding: const EdgeInsets.all(24),
+-                child: Column(
+-                  mainAxisSize: MainAxisSize.min,
+-                  children: [
+-                    const KuchieCharacterMotion(
+-                      phase: KuchieCharacterPhase.error,
+-                    ),
+-                    const SizedBox(height: 16),
+-                    const Text(
+-                      "Kuchie couldn't start",
+-                      style: TextStyle(
+-                        fontSize: 18,
+-                        fontWeight: FontWeight.w600,
+-                      ),
+-                      textAlign: TextAlign.center,
+-                    ),
+-                    const SizedBox(height: 12),
+-                    SelectableText(
+-                      message,
+-                      textAlign: TextAlign.center,
+-                      style: const TextStyle(fontSize: 13, height: 1.3),
+-                    ),
+-                    const SizedBox(height: 20),
+-                    FilledButton.icon(
+-                      onPressed: () async {
+-                        final log = crashLogForClipboard(logPath) ?? message;
+-                        await Clipboard.setData(ClipboardData(text: log));
+-                        if (context.mounted) {
+-                          ScaffoldMessenger.of(context).showSnackBar(
+-                            const SnackBar(
+-                              content: Text('Log copied to clipboard'),
+-                            ),
+-                            snackBarAnimationStyle: context.snackBarMotionStyle,
+-                          );
+-                        }
+-                      },
+-                      icon: const Icon(FluentIcons.copy_24_regular),
+-                      label: const Text('Copy log'),
++  Widget build(BuildContext context) => Directionality(
++    textDirection: TextDirection.ltr,
++    child: Material(
++      color: const Color(0xff242635),
++      child: ConstrainedBox(
++        constraints: const BoxConstraints(maxHeight: 460),
++        child: SingleChildScrollView(
++          primary: false,
++          padding: const EdgeInsets.all(14),
++          child: Column(
++            mainAxisSize: MainAxisSize.min,
++            crossAxisAlignment: CrossAxisAlignment.start,
++            children: [
++              const Text(
++                'Диагностика Kuchie',
++                style: TextStyle(
++                  color: Colors.white,
++                  fontSize: 18,
++                  fontWeight: FontWeight.w600,
++                ),
++              ),
++              Wrap(
++                spacing: 8,
++                children: [
++                  FilledButton(
++                    onPressed: copy,
++                    child: const Text('Копировать отчёт'),
++                  ),
++                  TextButton(
++                    onPressed: export,
++                    child: const Text(
++                      'Журнал в файл',
++                      style: TextStyle(color: Color(0xffd5c6ff)),
+                     ),
+-                    if (logPath != null) ...[
+-                      const SizedBox(height: 16),
+-                      SelectableText(
+-                        'Saved to:\n$logPath',
+-                        textAlign: TextAlign.center,
+-                        style: const TextStyle(fontSize: 11),
+-                      ),
+-                    ],
+-                  ],
++                  ),
++                ],
++              ),
++              if (feedback.isNotEmpty)
++                Text(feedback, style: const TextStyle(color: Colors.white)),
++              SelectableText(
++                report,
++                style: const TextStyle(
++                  fontSize: 13,
++                  height: 1.35,
++                  color: Colors.white,
+                 ),
+               ),
+-            ),
++            ],
+           ),
+         ),
+       ),
+-    );
+-  }
++    ),
++  );
+ }
 diff --git a/lib/src/widgets/manga_cover/grid/cover_grid_columns.dart b/lib/src/widgets/manga_cover/grid/cover_grid_columns.dart
 index 7adaaf2..b62c236 100644
 --- a/lib/src/widgets/manga_cover/grid/cover_grid_columns.dart
@@ -2133,12 +2457,14 @@ index 60d3099..150977e 100644
    }
 diff --git a/test/remanga_ui_test.dart b/test/remanga_ui_test.dart
 new file mode 100644
-index 0000000..6789a98
+index 0000000..7004b38
 --- /dev/null
 +++ b/test/remanga_ui_test.dart
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,150 @@
 +// Mozilla Public License 2.0, https://mozilla.org/MPL/2.0/
 +import 'package:flutter_test/flutter_test.dart';
++import 'package:flutter/services.dart';
++import 'package:kuchie/src/widgets/app_error_app.dart';
 +import 'package:hooks_riverpod/hooks_riverpod.dart';
 +import 'package:material_ui/material_ui.dart';
 +import 'package:kuchie/src/features/local_collection/data/remanga_sync.dart';
@@ -2146,6 +2472,50 @@ index 0000000..6789a98
 +import 'package:kuchie/src/widgets/manga_cover/widgets/badge_editor.dart';
 +
 +void main() {
++  testWidgets('inline log copy and clipboard failure in a scrolling page', (
++    tester,
++  ) async {
++    String? copied;
++    bool broken = false;
++    final messenger = tester.binding.defaultBinaryMessenger;
++    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
++      if (call.method == 'Clipboard.setData') {
++        if (broken) throw PlatformException(code: 'clipboard');
++        copied = call.arguments['text'];
++      }
++      return null;
++    });
++    addTearDown(
++      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
++    );
++    await tester.pumpWidget(
++      MaterialApp(
++        home: Scaffold(
++          body: ListView(
++            children: const [
++              DiagnosticPanel(
++                message: 'Failure ?token=hiddenValue',
++                trace: '#0 frame\n#1 package:kuchie/main.dart',
++              ),
++            ],
++          ),
++        ),
++      ),
++    );
++    await tester.pumpAndSettle();
++    await tester.tap(find.text('Копировать отчёт'));
++    await tester.pumpAndSettle();
++    expect(copied, contains('#0 frame'));
++    expect(copied, isNot(contains('hiddenValue')));
++    expect(find.text('Отчёт скопирован'), findsOneWidget);
++    broken = true;
++    await tester.tap(find.text('Копировать отчёт'));
++    await tester.pumpAndSettle();
++    expect(find.textContaining('Не удалось скопировать'), findsOneWidget);
++    expect(find.text('Журнал в файл'), findsOneWidget);
++    expect(tester.takeException(), isNull);
++  });
++
 +  testWidgets(
 +    'Kuchie Material host renders options, back button and cached sync time',
 +    (tester) async {
@@ -2241,6 +2611,69 @@ index 0000000..6789a98
 +    expect(tester.takeException(), isNull);
 +  });
 +}
+diff --git a/test/src/features/settings/library_badges_page_test.dart b/test/src/features/settings/library_badges_page_test.dart
+index a18e23b..01b5303 100644
+--- a/test/src/features/settings/library_badges_page_test.dart
++++ b/test/src/features/settings/library_badges_page_test.dart
+@@ -6,15 +6,12 @@ import 'package:kuchie/src/features/settings/widgets/settings_group_card/setting
+ import 'package:kuchie/src/global_providers/global_providers.dart';
+ import 'package:kuchie/src/l10n/generated/app_localizations.dart';
+ import 'package:kuchie/src/utils/motion/motion_tier.dart';
+-import 'package:kuchie/src/widgets/manga_cover/widgets/manga_badges.dart';
++import 'package:kuchie/src/widgets/manga_cover/widgets/badge_editor.dart';
+ import 'package:material_ui/material_ui.dart';
+ import 'package:shared_preferences/shared_preferences.dart';
+ 
+-/// The Badges page's cover is a library cover at its real size, and its
+-/// badges are the library's own size, so three of them fit as they do on a
+-/// real cover.
+ void main() {
+-  testWidgets('the preview cover and badges are at their real size', (
++  testWidgets('open the actual iOS badges page, move a counter and reopen it', (
+     tester,
+   ) async {
+     tester.view.physicalSize = const Size(400, 900);
+@@ -47,17 +44,29 @@ void main() {
+     await tester.tap(find.text('Badges'));
+     await tester.pumpAndSettle();
+ 
+-    // Unread, Downloaded and Number of sources all show by default.
+-    final preview = find.byType(MangaBadgePreview);
+-    expect(preview, findsOneWidget);
+-    final cover = tester.getSize(
+-      find.ancestor(of: preview, matching: find.byType(Container)).first,
++    expect(tester.takeException(), isNull);
++    expect(find.byType(BadgeEditor), findsOneWidget);
++    final counter = find.byKey(const ValueKey('move-unread'));
++    expect(counter, findsOneWidget);
++    await tester.tap(counter);
++    await tester.pumpAndSettle();
++    await tester.tap(find.text('Снизу справа'));
++    await tester.pumpAndSettle();
++    expect(
++      tester.widget<BadgeEditor>(find.byType(BadgeEditor)).positions['unread'],
++      3,
++    );
++    await tester.ensureVisible(find.text('Прочитано / всего'));
++    await tester.pumpAndSettle();
++    expect(tester.takeException(), isNull);
++    Navigator.of(tester.element(find.text('Прочитано / всего'))).pop();
++    await tester.pumpAndSettle();
++    await tester.tap(find.text('Badges'));
++    await tester.pumpAndSettle();
++    expect(
++      tester.widget<BadgeEditor>(find.byType(BadgeEditor)).positions['unread'],
++      3,
+     );
+-    expect(cover, const Size(150, 225));
+-    // Not blown up: as drawn on screen, a strip is the library's 20pt.
+-    final drawn = tester.getRect(preview);
+-    expect(drawn.height, 20);
+-    // Three badges take about half the cover, not its whole top.
+-    expect(drawn.width, lessThan(cover.width * .7));
++    expect(tester.takeException(), isNull);
+   });
+ }
 diff --git a/tool/check_shelves.dart b/tool/check_shelves.dart
 new file mode 100644
 index 0000000..587a6f1
