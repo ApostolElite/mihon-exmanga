@@ -544,10 +544,10 @@ index 0000000..461861c
 +    dir.replaceFirst(RegExp(r'^<\d{2}\.\d{2}\.\d{4}>'), '');
 diff --git a/lib/src/features/local_collection/data/remanga_sync.dart b/lib/src/features/local_collection/data/remanga_sync.dart
 new file mode 100644
-index 0000000..512dc1c
+index 0000000..4571eed
 --- /dev/null
 +++ b/lib/src/features/local_collection/data/remanga_sync.dart
-@@ -0,0 +1,496 @@
+@@ -0,0 +1,511 @@
 +// Mozilla Public License 2.0, https://mozilla.org/MPL/2.0/
 +import 'dart:async';
 +import 'dart:convert';
@@ -672,7 +672,20 @@ index 0000000..512dc1c
 +class ReSync extends ChangeNotifier with WidgetsBindingObserver {
 +  ReSync(this.services);
 +  final Future<LocalCollectionServices> Function() services;
-+  final prefs = SharedPreferencesAsync();
++  late final prefs = SharedPreferencesAsync();
++  Set<String> bottomBadges = const {};
++  void setBottom(String id, bool bottom) {
++    if (!ready || bottomBadges.contains(id) == bottom) return;
++    bottomBadges = Set.of(bottomBadges);
++    if (bottom) {
++      bottomBadges.add(id);
++    } else {
++      bottomBadges.remove(id);
++    }
++    emit();
++    unawaited(prefs.setStringList('re.bottom', bottomBadges.toList()));
++  }
++
 +  bool enabled = false,
 +      busy = false,
 +      ready = false,
@@ -697,6 +710,8 @@ index 0000000..512dc1c
 +    WidgetsBinding.instance.addObserver(this);
 +    try {
 +      final p = await prefs.getAll();
++      if (p['re.bottom'] case final List ids)
++        bottomBadges = ids.whereType<String>().toSet();
 +      enabled = p['re.library'] == true;
 +      showProgress = p['re.progress'] != false;
 +      showTranslation = p['re.translation'] != false;
@@ -1073,12 +1088,12 @@ index 791494e..6895ce9 100644
            listenable: preferences.updates,
 diff --git a/lib/src/features/local_collection/presentation/remanga_library.dart b/lib/src/features/local_collection/presentation/remanga_library.dart
 new file mode 100644
-index 0000000..c724061
+index 0000000..261e591
 --- /dev/null
 +++ b/lib/src/features/local_collection/presentation/remanga_library.dart
-@@ -0,0 +1,357 @@
+@@ -0,0 +1,358 @@
 +// Mozilla Public License 2.0, https://mozilla.org/MPL/2.0/
-+import 'package:flutter/material.dart';
++import 'package:material_ui/material_ui.dart';
 +import 'package:hooks_riverpod/hooks_riverpod.dart';
 +
 +import '../data/local_catalog.dart';
@@ -1154,7 +1169,7 @@ index 0000000..c724061
 +                  sync.error ??
 +                      (state == null
 +                          ? 'Используется вход через WebView ReManga'
-+                          : 'Проверено ${time.day}.${time.month} в ${TimeOfDay.fromDateTime(time).format(context)}'),
++                          : 'Проверено ${time.day}.${time.month} в ${time.hour.toString().padLeft(2, '0')}:${time.minute.toString().padLeft(2, '0')}'),
 +                ),
 +                trailing: sync.busy
 +                    ? TextButton(
@@ -1340,7 +1355,8 @@ index 0000000..c724061
 +    );
 +    return SizedBox(
 +      height: height,
-+      child: InkWell(
++      child: GestureDetector(
++        behavior: HitTestBehavior.opaque,
 +        onTap: open,
 +        child: Column(
 +          crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1435,26 +1451,133 @@ index 0000000..c724061
 +  }
 +}
 diff --git a/lib/src/features/settings/presentation/library/widgets/library_display/library_display_settings.dart b/lib/src/features/settings/presentation/library/widgets/library_display/library_display_settings.dart
-index 45acf60..cd47cf6 100644
+index 45acf60..e717252 100644
 --- a/lib/src/features/settings/presentation/library/widgets/library_display/library_display_settings.dart
 +++ b/lib/src/features/settings/presentation/library/widgets/library_display/library_display_settings.dart
-@@ -24,6 +24,8 @@ import '../../../../../../widgets/manga_cover/providers/manga_cover_providers.da
+@@ -24,6 +24,11 @@ import '../../../../../../widgets/manga_cover/providers/manga_cover_providers.da
  import '../../../../../../widgets/manga_cover/widgets/manga_badges.dart';
  import '../../../../../library/presentation/library/controller/library_controller.dart';
  import '../../../../../local_collection/presentation/local_ui.dart';
 +import '../../../../../local_collection/presentation/remanga_library.dart';
-+import '../../../../../library/presentation/library/widgets/library_manga_badges.dart' show BadgeLayoutList;
++import '../../../../../local_collection/data/remanga_sync.dart';
++import '../../../../../../widgets/manga_cover/widgets/badge_editor.dart';
++import '../../../../../library/presentation/library/widgets/library_manga_badges.dart'
++    show BadgeLayoutList;
  import '../../../../../security/security_settings_screen.dart';
  import '../../../../search/settings_search_registry.dart';
  import '../../../../widgets/settings_group_card/settings_group_card.dart';
-@@ -566,7 +568,11 @@ class _BadgesPage extends ConsumerWidget {
-             ),
+@@ -492,11 +497,6 @@ class _BadgesSheet extends ConsumerWidget {
+   }
+ }
+ 
+-/// iOS: the badges as a page, with a cover that shows them; each badge
+-/// springs in when it is turned on.
+-/// About a library cover on a phone, two to a row (the mockup's own).
+-const double _previewCoverWidth = 150;
+-
+ class _BadgesPage extends ConsumerWidget {
+   const _BadgesPage();
+ 
+@@ -509,64 +509,51 @@ class _BadgesPage extends ConsumerWidget {
+     final onDeviceShown = ref.watch(onDeviceBadgeMeaningfulProvider);
+     final onDevice = onDeviceShown && ref.watch(onDeviceBadgeProvider).ifNull();
+     final sources = ref.watch(sourcesBadgeProvider).ifNull();
+-    final colors = context.theme.colorScheme;
+-    final key = '${unreadMode.isVisible}$downloaded$onDevice$sources';
++    final layout = ref.watch(libraryBadgeLayoutProvider);
++    final sync = ref.watch(reSyncProvider);
++    final samples = {
++      if (sources) 'sources': '▤ 2',
++      if (unreadMode.isVisible)
++        'unread': unreadMode == UnreadBadgeMode.dot ? '●' : '3',
++      if (downloaded) 'downloaded': '5',
++      if (onDevice) 'onDevice': '✓',
++    };
+     return SettingsListPage(
+       title: context.l10n.badges,
+       children: [
+-        Padding(
+-          padding: EdgeInsets.fromLTRB(16, 8, 16, 0).onDesktopPageLine(context),
+-          child: DecoratedBox(
+-            decoration: BoxDecoration(
+-              color: context.theme.cardTheme.color ?? colors.surfaceContainer,
+-              borderRadius: BorderRadius.circular(26),
+-            ),
+-            child: Padding(
+-              padding: const EdgeInsets.symmetric(vertical: 22),
+-              child: Center(
+-                child: ExcludeSemantics(
+-                  child: RepaintBoundary(
+-                    // A library cover at its real size, badges at theirs and
+-                    // where covers carry them: what the library will show.
+-                    child: Container(
+-                      width: _previewCoverWidth,
+-                      height: _previewCoverWidth * 3 / 2,
+-                      decoration: BoxDecoration(
+-                        color: colors.primaryContainer,
+-                        borderRadius: BorderRadius.circular(12),
+-                      ),
+-                      alignment: AlignmentDirectional.topStart,
+-                      padding: kCoverBadgeInsets,
+-                      child: AnimatedSwitcher(
+-                        duration: context.motionDuration(
+-                          const Duration(milliseconds: 420),
+-                        ),
+-                        switchInCurve: context.motionCurve(Curves.elasticOut),
+-                        transitionBuilder: (child, animation) =>
+-                            ScaleTransition(
+-                              alignment: Alignment.topLeft,
+-                              scale: animation,
+-                              child: child,
+-                            ),
+-                        child: KeyedSubtree(
+-                          key: ValueKey(key),
+-                          child: MangaBadgePreview(
+-                            unread: unreadMode.isVisible,
+-                            unreadAsDot: unreadMode == UnreadBadgeMode.dot,
+-                            downloaded: downloaded,
+-                            onDevice: onDevice,
+-                            sources: sources,
+-                          ),
+-                        ),
+-                      ),
+-                    ),
+-                  ),
+-                ),
+-              ),
+-            ),
++        BadgeEditor(
++          samples: samples,
++          positions: {
++            for (final p in layout)
++              if (samples.containsKey(p.badge.id))
++                p.badge.id:
++                    (p.side == BadgeSide.right ? 1 : 0) +
++                    (sync.bottomBadges.contains(p.badge.id) ? 2 : 0),
++          },
++          move: (id, corner) {
++            final right = {
++              for (final p in layout)
++                if (p.side == BadgeSide.right) p.badge.id,
++            };
++            if (corner.isOdd) {
++              right.add(id);
++            } else {
++              right.remove(id);
++            }
++            ref.read(badgeRightSideProvider.notifier).update(right.toList());
++            sync.setBottom(id, corner >= 2);
++          },
++        ),
++        const SizedBox(height: 12),
++        const ReOptions(),
++        const Padding(
++          padding: EdgeInsets.all(14),
++          child: Text(
++            'Перетаскивайте строки за ручку. Стрелка меняет сторону на обложке.',
            ),
          ),
 -        const SizedBox(height: 26),
-+        const SizedBox(height: 12),
-+        const ReOptions(),
-+        const Padding(padding:EdgeInsets.all(14),child:Text('Перетаскивайте строки за ручку. Стрелка меняет сторону на обложке.')),
 +        const BadgeLayoutList(),
 +        const SizedBox(height: 12),
          SettingsGroupCard(
@@ -1478,8 +1601,299 @@ index 7adaaf2..b62c236 100644
    return iosAutoColumns(landscape ? size.longestSide : size.shortestSide);
  }
  
+diff --git a/lib/src/widgets/manga_cover/grid/manga_cover_grid_tile.dart b/lib/src/widgets/manga_cover/grid/manga_cover_grid_tile.dart
+index 6e8327e..2592674 100644
+--- a/lib/src/widgets/manga_cover/grid/manga_cover_grid_tile.dart
++++ b/lib/src/widgets/manga_cover/grid/manga_cover_grid_tile.dart
+@@ -414,9 +414,31 @@ class _MangaCoverGridTileState extends State<MangaCoverGridTile> {
+               child: MangaBadgesRow(
+                 manga: widget.manga!,
+                 showCountBadges: widget.showCountBadges,
++                bottom: widget.showCountBadges ? false : null,
+                 padding: kCoverBadgeInsets,
+               ),
+             ),
++          if (widget.showBadges &&
++              widget.showCountBadges &&
++              widget.manga != null &&
++              (widget.badgeCountOverride ?? 0) <= 0)
++            Positioned(
++              left: 0,
++              right: 0,
++              bottom: _overlayTitle
++                  ? 56
++                  : widget.onContinueReading != null && !widget.selected
++                  ? 48
++                  : 8,
++              child: IgnorePointer(
++                child: MangaBadgesRow(
++                  manga: widget.manga!,
++                  showCountBadges: true,
++                  bottom: true,
++                  padding: const EdgeInsets.symmetric(horizontal: 8),
++                ),
++              ),
++            ),
+           if (widget.selected && widget.showSelectedCheck)
+             Positioned(
+               top: 4,
+diff --git a/lib/src/widgets/manga_cover/widgets/badge_editor.dart b/lib/src/widgets/manga_cover/widgets/badge_editor.dart
+new file mode 100644
+index 0000000..e8cfe75
+--- /dev/null
++++ b/lib/src/widgets/manga_cover/widgets/badge_editor.dart
+@@ -0,0 +1,249 @@
++// Mozilla Public License 2.0, https://mozilla.org/MPL/2.0/
++import 'package:flutter/gestures.dart' show EagerGestureRecognizer;
++import 'package:material_ui/material_ui.dart';
++
++/// Corners in physical order: upper left, upper right, lower left, lower right.
++class BadgeEditor extends StatefulWidget {
++  const BadgeEditor({
++    super.key,
++    required this.positions,
++    required this.move,
++    required this.samples,
++  });
++  final Map<String, int> positions;
++  final Map<String, String> samples;
++  final void Function(String, int) move;
++  @override
++  State<BadgeEditor> createState() => _BadgeEditorState();
++}
++
++class _BadgeEditorState extends State<BadgeEditor> {
++  final surface = GlobalKey();
++  String? selected;
++  Offset? drag;
++  int? hover;
++  static const names = [
++    'Сверху слева',
++    'Сверху справа',
++    'Снизу слева',
++    'Снизу справа',
++  ];
++  void update(Offset global) {
++    final box = surface.currentContext?.findRenderObject();
++    if (box is! RenderBox || !box.hasSize) return;
++    final p = box.globalToLocal(global);
++    setState(() {
++      drag = p;
++      hover = box.size.contains(p)
++          ? (p.dy >= box.size.height / 2 ? 2 : 0) +
++                (p.dx >= box.size.width / 2 ? 1 : 0)
++          : null;
++    });
++  }
++
++  void finish(bool accept) {
++    final corner = hover;
++    final id = selected;
++    setState(() {
++      hover = null;
++      drag = null;
++    });
++    if (accept && id != null && corner != null) widget.move(id, corner);
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    final colors = Theme.of(context).colorScheme;
++    final active = widget.positions.containsKey(selected)
++        ? selected
++        : widget.positions.keys.firstOrNull;
++    if (active == null)
++      return const Padding(
++        padding: EdgeInsets.all(14),
++        child: Text('Включите счётчик ниже, чтобы выбрать его положение.'),
++      );
++    Widget sample(String id) {
++      final color = switch (id) {
++        'unread' => colors.primary,
++        'downloaded' => colors.tertiary,
++        _ => colors.secondary,
++      };
++      return Container(
++        alignment: Alignment.center,
++        width: 42,
++        height: 34,
++        decoration: BoxDecoration(
++          color: color,
++          borderRadius: BorderRadius.circular(9),
++          border: id == active
++              ? Border.all(color: colors.onSurface, width: 2)
++              : null,
++        ),
++        child: FittedBox(
++          child: Text(
++            widget.samples[id] ?? '•',
++            style: TextStyle(
++              color: switch (id) {
++                'unread' => colors.onPrimary,
++                'downloaded' => colors.onTertiary,
++                _ => colors.onSecondary,
++              },
++              fontWeight: FontWeight.bold,
++            ),
++          ),
++        ),
++      );
++    }
++
++    Widget quadrant(int i) => Expanded(
++      child: Container(
++        alignment: [
++          Alignment.topLeft,
++          Alignment.topRight,
++          Alignment.bottomLeft,
++          Alignment.bottomRight,
++        ][i],
++        decoration: BoxDecoration(
++          color: hover == i ? colors.primary.withValues(alpha: .28) : null,
++          borderRadius: BorderRadius.circular(12),
++        ),
++        child: Wrap(
++          alignment: i.isOdd ? WrapAlignment.end : WrapAlignment.start,
++          children: [
++            for (final e in widget.positions.entries)
++              if (e.value == i)
++                Semantics(
++                  label: badgeName(e.key),
++                  selected: e.key == active,
++                  button: true,
++                  child: RawGestureDetector(
++                    gestures: {
++                      EagerGestureRecognizer:
++                          GestureRecognizerFactoryWithHandlers<
++                            EagerGestureRecognizer
++                          >(() => EagerGestureRecognizer(), (_) {}),
++                    },
++                    child: Listener(
++                      key: ValueKey('move-${e.key}'),
++                      behavior: HitTestBehavior.opaque,
++                      onPointerDown: (event) {
++                        selected = e.key;
++                        update(event.position);
++                      },
++                      onPointerMove: (event) => update(event.position),
++                      onPointerUp: (event) {
++                        update(event.position);
++                        finish(true);
++                      },
++                      onPointerCancel: (_) => finish(false),
++                      child: SizedBox(
++                        width: 46,
++                        height: 46,
++                        child: Center(
++                          child: Opacity(
++                            opacity: drag != null && active == e.key
++                                ? 0.25
++                                : 1.0,
++                            child: sample(e.key),
++                          ),
++                        ),
++                      ),
++                    ),
++                  ),
++                ),
++          ],
++        ),
++      ),
++    );
++    return Column(
++      children: [
++        const Padding(
++          padding: EdgeInsets.all(12),
++          child: Text(
++            'Перетащите значок в угол обложки или выберите его и нажмите на нужный угол.',
++            textAlign: TextAlign.center,
++          ),
++        ),
++        Container(
++          width: 240,
++          height: 288,
++          clipBehavior: Clip.antiAlias,
++          decoration: BoxDecoration(
++            borderRadius: BorderRadius.circular(18),
++            gradient: LinearGradient(
++              begin: Alignment.topLeft,
++              end: Alignment.bottomRight,
++              colors: [colors.primaryContainer, colors.surfaceContainerHighest],
++            ),
++          ),
++          child: Stack(
++            key: surface,
++            fit: StackFit.expand,
++            children: [
++              Center(
++                child: Icon(
++                  Icons.menu_book_rounded,
++                  size: 64,
++                  color: colors.onSurface.withValues(alpha: .16),
++                ),
++              ),
++              Column(
++                children: [
++                  for (final i in [0, 2])
++                    Expanded(
++                      child: Row(
++                        textDirection: TextDirection.ltr,
++                        children: [quadrant(i), quadrant(i + 1)],
++                      ),
++                    ),
++                ],
++              ),
++              if (drag case final p?)
++                Positioned(
++                  left: p.dx - 21,
++                  top: p.dy - 17,
++                  child: IgnorePointer(child: sample(active)),
++                ),
++            ],
++          ),
++        ),
++        Padding(
++          padding: const EdgeInsets.only(top: 10, bottom: 6),
++          child: Text(
++            badgeName(active),
++            style: Theme.of(context).textTheme.titleMedium,
++          ),
++        ),
++        for (final i in [0, 2])
++          Row(
++            textDirection: TextDirection.ltr,
++            children: [
++              for (final j in [i, i + 1])
++                Expanded(
++                  child: Padding(
++                    padding: const EdgeInsets.all(3),
++                    child: widget.positions[active] == j
++                        ? FilledButton(
++                            onPressed: () => widget.move(active, j),
++                            child: Text(names[j], textAlign: TextAlign.center),
++                          )
++                        : OutlinedButton(
++                            onPressed: () => widget.move(active, j),
++                            child: Text(names[j], textAlign: TextAlign.center),
++                          ),
++                  ),
++                ),
++            ],
++          ),
++      ],
++    );
++  }
++
++  String badgeName(String id) => switch (id) {
++    'sources' => 'Количество источников',
++    'unread' => 'Непрочитано',
++    'downloaded' => 'Загружено',
++    'onDevice' => 'На устройстве',
++    _ => id,
++  };
++}
 diff --git a/lib/src/widgets/manga_cover/widgets/manga_badges.dart b/lib/src/widgets/manga_cover/widgets/manga_badges.dart
-index 60d3099..85b95cd 100644
+index 60d3099..150977e 100644
 --- a/lib/src/widgets/manga_cover/widgets/manga_badges.dart
 +++ b/lib/src/widgets/manga_cover/widgets/manga_badges.dart
 @@ -15,6 +15,8 @@ import '../../../features/library/presentation/library/controller/source_groups.
@@ -1491,7 +1905,18 @@ index 60d3099..85b95cd 100644
  import '../../../utils/extensions/custom_extensions.dart';
  import '../../../utils/misc/language_flag.dart';
  import '../../../utils/motion/reduce_motion.dart';
-@@ -105,6 +107,37 @@ class MangaBadgesRow extends ConsumerWidget {
+@@ -68,8 +70,10 @@ class MangaBadgesRow extends ConsumerWidget {
+     required this.manga,
+     this.showCountBadges = false,
+     this.padding,
++    this.bottom,
+   });
+   final MangaDto manga;
++  final bool? bottom;
+ 
+   /// False shows only the library marker; true uses the configured library badge set.
+   final bool showCountBadges;
+@@ -105,6 +109,37 @@ class MangaBadgesRow extends ConsumerWidget {
        );
      }
  
@@ -1529,7 +1954,7 @@ index 60d3099..85b95cd 100644
      final layout = ref.watch(libraryBadgeLayoutProvider);
      final unreadMode =
          ref.watch(unreadBadgeStyleProvider) ?? UnreadBadgeMode.count;
-@@ -135,23 +168,25 @@ class MangaBadgesRow extends ConsumerWidget {
+@@ -135,23 +170,25 @@ class MangaBadgesRow extends ConsumerWidget {
      _Segment? segmentFor(LibraryBadge badge) {
        switch (badge) {
          case LibraryBadge.sources:
@@ -1561,7 +1986,22 @@ index 60d3099..85b95cd 100644
              return null;
            }
            return _textSegment(
-@@ -243,16 +278,26 @@ class MangaBadgesRow extends ConsumerWidget {
+@@ -206,9 +243,14 @@ class MangaBadgesRow extends ConsumerWidget {
+       }
+     }
+ 
++    final lower = bottom == null
++        ? const <String>{}
++        : ref.watch(reSyncProvider.select((s) => s.bottomBadges));
+     final left = <_Segment>[];
+     final right = <_Segment>[];
+     for (final placement in layout) {
++      if (bottom != null && lower.contains(placement.badge.id) != bottom)
++        continue;
+       final segment = segmentFor(placement.badge);
+       if (segment == null) continue;
+       (placement.side == BadgeSide.left ? left : right).add(segment);
+@@ -243,16 +285,26 @@ class MangaBadgesRow extends ConsumerWidget {
                ],
              );
            }
@@ -1591,7 +2031,7 @@ index 60d3099..85b95cd 100644
                ),
              ],
            );
-@@ -576,7 +621,7 @@ class MangaBadge extends StatelessWidget {
+@@ -576,7 +628,7 @@ class MangaBadge extends StatelessWidget {
  /// The cover's badges with sample numbers, so badge settings show exactly
  /// what library covers carry: counts top-left, the on-device check
  /// top-right.
@@ -1600,7 +2040,7 @@ index 60d3099..85b95cd 100644
    const MangaBadgePreview({
      super.key,
      required this.unread,
-@@ -593,42 +638,60 @@ class MangaBadgePreview extends StatelessWidget {
+@@ -593,42 +645,60 @@ class MangaBadgePreview extends StatelessWidget {
    final bool unreadAsDot;
  
    @override
@@ -1691,6 +2131,116 @@ index 60d3099..85b95cd 100644
        ),
      );
    }
+diff --git a/test/remanga_ui_test.dart b/test/remanga_ui_test.dart
+new file mode 100644
+index 0000000..6789a98
+--- /dev/null
++++ b/test/remanga_ui_test.dart
+@@ -0,0 +1,104 @@
++// Mozilla Public License 2.0, https://mozilla.org/MPL/2.0/
++import 'package:flutter_test/flutter_test.dart';
++import 'package:hooks_riverpod/hooks_riverpod.dart';
++import 'package:material_ui/material_ui.dart';
++import 'package:kuchie/src/features/local_collection/data/remanga_sync.dart';
++import 'package:kuchie/src/features/local_collection/presentation/remanga_library.dart';
++import 'package:kuchie/src/widgets/manga_cover/widgets/badge_editor.dart';
++
++void main() {
++  testWidgets(
++    'Kuchie Material host renders options, back button and cached sync time',
++    (tester) async {
++      tester.view.physicalSize = const Size(390, 844);
++      tester.view.devicePixelRatio = 1;
++      addTearDown(tester.view.reset);
++      final sync = ReSync(() async => throw StateError('unexpected network'))
++        ..ready = true
++        ..enabled = true
++        ..snapshot = ReSnapshot({
++          'updated': DateTime(2026, 12, 24, 9, 7).millisecondsSinceEpoch,
++          'shelves': [
++            {'id': 1, 'name': 'Читаю'},
++          ],
++          'items': [
++            {'dir': 'example', 'shelf': 1},
++          ],
++        });
++      await tester.pumpWidget(
++        ProviderScope(
++          overrides: [reSyncProvider.overrideWith((ref) => sync)],
++          child: MaterialApp(
++            theme: ThemeData(platform: TargetPlatform.iOS),
++            home: Scaffold(
++              body: Builder(
++                builder: (context) => ListView(
++                  children: [
++                    const ReOptions(),
++                    TextButton(
++                      onPressed: () => Navigator.of(context).push(
++                        MaterialPageRoute<void>(
++                          builder: (_) => const ReSettings(),
++                        ),
++                      ),
++                      child: const Text('Open'),
++                    ),
++                  ],
++                ),
++              ),
++            ),
++          ),
++        ),
++      );
++      await tester.pumpAndSettle();
++      expect(tester.takeException(), isNull);
++      expect(find.text('Прочитано / всего'), findsOneWidget);
++      await tester.tap(find.text('Open'));
++      await tester.pumpAndSettle();
++      expect(tester.takeException(), isNull);
++      expect(find.textContaining('09:07'), findsOneWidget);
++      expect(find.text('Читаю'), findsOneWidget);
++      await tester.pageBack();
++      await tester.pumpAndSettle();
++      expect(tester.takeException(), isNull);
++    },
++  );
++  testWidgets('Drag individual badges then set a corner by tapping', (
++    tester,
++  ) async {
++    final positions = {'unread': 0, 'sources': 0, 'downloaded': 0};
++    await tester.pumpWidget(
++      MaterialApp(
++        home: Scaffold(
++          body: ListView(
++            children: [
++              StatefulBuilder(
++                builder: (context, change) => BadgeEditor(
++                  positions: positions,
++                  samples: const {
++                    'unread': '3',
++                    'sources': '2',
++                    'downloaded': '5',
++                  },
++                  move: (id, i) => change(() => positions[id] = i),
++                ),
++              ),
++            ],
++          ),
++        ),
++      ),
++    );
++    await tester.pumpAndSettle();
++    final badge = find.byKey(const ValueKey('move-unread'));
++    await tester.drag(badge, const Offset(158, 200));
++    await tester.pumpAndSettle();
++    expect(positions, {'unread': 3, 'sources': 0, 'downloaded': 0});
++    await tester.tap(find.byKey(const ValueKey('move-sources')));
++    await tester.pumpAndSettle();
++    await tester.ensureVisible(find.text('Снизу слева'));
++    await tester.tap(find.text('Снизу слева'));
++    await tester.pumpAndSettle();
++    expect(positions, {'unread': 3, 'sources': 2, 'downloaded': 0});
++    expect(tester.takeException(), isNull);
++  });
++}
 diff --git a/tool/check_shelves.dart b/tool/check_shelves.dart
 new file mode 100644
 index 0000000..587a6f1

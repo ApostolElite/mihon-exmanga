@@ -109,6 +109,7 @@ jobs:
           tool/bootstrap
           dart tool/check_remanga.dart
           dart tool/check_shelves.dart
+          flutter test --no-pub test/remanga_ui_test.dart
       - name: Verify archives and prepare runtime
         working-directory: app
         run: ios/MihonRuntime/prepare.sh
