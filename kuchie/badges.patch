@@ -1,0 +1,1680 @@
+diff --git a/lib/src/features/security/security_settings_screen.dart b/lib/src/features/security/security_settings_screen.dart
+index a85e838..a609ee8 100644
+--- a/lib/src/features/security/security_settings_screen.dart
++++ b/lib/src/features/security/security_settings_screen.dart
+@@ -32,8 +32,10 @@ class SettingsListPage extends StatelessWidget {
+     required this.title,
+     required this.children,
+     this.actions,
++    this.pinFirst=false,
+   });
+ 
++  final bool pinFirst;
+   final String title;
+   final List<Widget> children;
+   final List<Widget>? actions;
+@@ -50,7 +52,15 @@ class SettingsListPage extends StatelessWidget {
+       builder: (context) => Center(
+         child: ConstrainedBox(
+           constraints: settingsPageConstraints(context),
+-          child: ListView(
++          child: pinFirst && children.isNotEmpty ? LayoutBuilder(builder:(context,box){
++            final safe=MediaQuery.paddingOf(context);
++            final pin=box.maxHeight-safe.vertical>=610 && MediaQuery.textScalerOf(context).scale(14)<=18;
++            if(!pin)return ListView(padding:EdgeInsets.only(top:safe.top+8,bottom:safe.bottom+16),children:children);
++            return Column(children:[
++              Padding(padding:EdgeInsets.only(top:safe.top+8),child:children.first),
++              Expanded(child:ListView(padding:EdgeInsets.only(bottom:safe.bottom+16),children:children.skip(1).toList())),
++            ]);
++          }):ListView(
+             padding: EdgeInsets.fromLTRB(
+               0,
+               MediaQuery.paddingOf(context).top + 8,
+diff --git a/lib/src/features/settings/presentation/library/widgets/library_display/library_display_settings.dart b/lib/src/features/settings/presentation/library/widgets/library_display/library_display_settings.dart
+index 45acf60..7712719 100644
+--- a/lib/src/features/settings/presentation/library/widgets/library_display/library_display_settings.dart
++++ b/lib/src/features/settings/presentation/library/widgets/library_display/library_display_settings.dart
+@@ -24,6 +24,9 @@ import '../../../../../../widgets/manga_cover/providers/manga_cover_providers.da
+ import '../../../../../../widgets/manga_cover/widgets/manga_badges.dart';
+ import '../../../../../library/presentation/library/controller/library_controller.dart';
+ import '../../../../../local_collection/presentation/local_ui.dart';
++import '../../../../../local_collection/presentation/remanga_library.dart';
++import '../../../../../local_collection/data/remanga_sync.dart';
++import '../../../../../../widgets/manga_cover/widgets/badge_editor.dart';
+ import '../../../../../security/security_settings_screen.dart';
+ import '../../../../search/settings_search_registry.dart';
+ import '../../../../widgets/settings_group_card/settings_group_card.dart';
+@@ -492,12 +495,7 @@ class _BadgesSheet extends ConsumerWidget {
+   }
+ }
+ 
+-/// iOS: the badges as a page, with a cover that shows them; each badge
+-/// springs in when it is turned on.
+-/// About a library cover on a phone, two to a row (the mockup's own).
+-const double _previewCoverWidth = 150;
+-
+-class _BadgesPage extends ConsumerWidget {
++class _BadgesPage extends HookConsumerWidget {
+   const _BadgesPage();
+ 
+   @override
+@@ -509,54 +507,333 @@ class _BadgesPage extends ConsumerWidget {
+     final onDeviceShown = ref.watch(onDeviceBadgeMeaningfulProvider);
+     final onDevice = onDeviceShown && ref.watch(onDeviceBadgeProvider).ifNull();
+     final sources = ref.watch(sourcesBadgeProvider).ifNull();
+-    final colors = context.theme.colorScheme;
+-    final key = '${unreadMode.isVisible}$downloaded$onDevice$sources';
++    final tab = useState(0);
++    final scheme = Theme.of(context).colorScheme;
++    final layout = ref.watch(libraryBadgeLayoutProvider);
++    final sync = ref.watch(reSyncProvider);
++    final samples = {
++      if (sources && (tab.value != 2 || sync.colors['hideSingle'] != 1))
++        'sources': tab.value == 2 ? '1' : '2',
++      if (unreadMode.isVisible)
++        'unread': unreadMode == UnreadBadgeMode.dot ? '●' : '3',
++      if (downloaded && (tab.value != 2 || sync.colors['hideZero'] != 1))
++        'downloaded': tab.value == 2 ? '0' : '5',
++      if (onDevice) 'onDevice': '✓',
++    };
++    Widget colorButton(String id, String label, Color base) {
++      final colorKey = id == 'translation' ? 'status.Продолжается' : id;
++      final color = Color(sync.colors[colorKey] ?? base.toARGB32());
++      return IconButton(
++        key: ValueKey('color-$id'),
++        tooltip: 'Цвет · $label',
++        icon: Container(
++          width: 23,
++          height: 23,
++          decoration: BoxDecoration(
++            shape: BoxShape.circle,
++            color: color,
++            border: Border.all(color: scheme.outlineVariant),
++          ),
++        ),
++        onPressed: () async {
++          final value = await showDialog<int>(
++            context: context,
++            builder: (_) => _ColorDialog(label, color),
++          );
++          if (value != null && context.mounted)
++            sync.paint(colorKey, value < 0 ? null : value);
++        },
++      );
++    }
++
++    Widget option(
++      String id,
++      String title,
++      String? hint,
++      bool value,
++      ValueChanged<bool> change,
++      Color base,
++    ) => Row(
++      children: [
++        colorButton(id, title, base),
++        Expanded(
++          child: CompactSwitchListTile(
++            key: ValueKey('toggle-$id'),
++            contentPadding: const EdgeInsets.only(right: 12),
++            title: Text(title),
++            subtitle: hint == null ? null : Text(hint),
++            value: value,
++            onChanged: change,
++          ),
++        ),
++      ],
++    );
++    Widget choices(String id, String title, List<String> items, int fallback) =>
++        Padding(
++          padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 12),
++          child: Column(
++            crossAxisAlignment: CrossAxisAlignment.start,
++            children: [
++              Text(title, style: Theme.of(context).textTheme.labelLarge),
++              const SizedBox(height: 6),
++              _BadgeTabs(
++                items: items,
++                selected: sync.colors[id] ?? fallback,
++                choose: (index) => sync.paint(id, index),
++              ),
++            ],
++          ),
++        );
++    Widget flag(String id, String title, {bool initial = false}) =>
++        CompactSwitchListTile(
++          key: ValueKey('style-$id'),
++          title: Text(title),
++          value: (sync.colors[id] ?? (initial ? 1 : 0)) == 1,
++          onChanged: (v) => sync.paint(id, v ? 1 : 0),
++        );
+     return SettingsListPage(
+       title: context.l10n.badges,
++      pinFirst: true,
+       children: [
++        BadgeEditor(
++          palette: sync.colors,
++          caption: ReCaption(
++            id: 0,
++            title: 'Невероятное обучение',
++            open: () {},
++            preview: true,
++            height:
++                MediaQuery.textScalerOf(context).scale(13) *
++                    (sync.showShelf ? 4.7 : 3.6) +
++                10.0,
++          ),
++          reorder: (id) {
++            final ids = layout.map((entry) => entry.badge.id).toList();
++            final side = layout
++                .firstWhere((entry) => entry.badge.id == id)
++                .side;
++            final group = [
++              for (final entry in layout)
++                if (entry.side == side &&
++                    samples.containsKey(entry.badge.id) &&
++                    sync.bottomBadges.contains(entry.badge.id) ==
++                        sync.bottomBadges.contains(id))
++                  entry.badge.id,
++            ];
++            if (group.length < 2) return;
++            final next = group[(group.indexOf(id) + 1) % group.length];
++            final a = ids.indexOf(id), b = ids.indexOf(next);
++            ids[a] = next;
++            ids[b] = id;
++            ref.read(badgeOrderProvider.notifier).update(ids);
++          },
++          samples: samples,
++          positions: {
++            for (final p in layout)
++              if (samples.containsKey(p.badge.id))
++                p.badge.id:
++                    (p.side == BadgeSide.right ? 1 : 0) +
++                    (sync.bottomBadges.contains(p.badge.id) ? 2 : 0),
++          },
++          move: (id, corner) {
++            final right = {
++              for (final p in layout)
++                if (p.side == BadgeSide.right) p.badge.id,
++            };
++            if (corner.isOdd) {
++              right.add(id);
++            } else {
++              right.remove(id);
++            }
++            ref.read(badgeRightSideProvider.notifier).update(right.toList());
++            sync.setBottom(id, corner >= 2);
++          },
++        ),
++        const SizedBox(height: 12),
+         Padding(
+-          padding: EdgeInsets.fromLTRB(16, 8, 16, 0).onDesktopPageLine(context),
+-          child: DecoratedBox(
+-            decoration: BoxDecoration(
+-              color: context.theme.cardTheme.color ?? colors.surfaceContainer,
+-              borderRadius: BorderRadius.circular(26),
+-            ),
+-            child: Padding(
+-              padding: const EdgeInsets.symmetric(vertical: 22),
+-              child: Center(
+-                child: ExcludeSemantics(
+-                  child: RepaintBoundary(
+-                    // A library cover at its real size, badges at theirs and
+-                    // where covers carry them: what the library will show.
+-                    child: Container(
+-                      width: _previewCoverWidth,
+-                      height: _previewCoverWidth * 3 / 2,
+-                      decoration: BoxDecoration(
+-                        color: colors.primaryContainer,
+-                        borderRadius: BorderRadius.circular(12),
++          padding: const EdgeInsets.symmetric(horizontal: 16),
++          child: _BadgeTabs(
++            items: const ['Обложка', 'Подписи', 'Стиль'],
++            selected: tab.value,
++            choose: (v) => tab.value = v,
++          ),
++        ),
++        const SizedBox(height: 12),
++        if (tab.value == 0)
++          SettingsGroupCard(
++            children: [
++              option(
++                'unread',
++                'Осталось прочитать',
++                'Всего минус прочитанные',
++                unreadMode.isVisible,
++                (on) => ref
++                    .read(unreadBadgeStyleProvider.notifier)
++                    .update(
++                      on ? UnreadBadgeMode.count : UnreadBadgeMode.hidden,
++                    ),
++                scheme.primary,
++              ),
++              option(
++                'downloaded',
++                'Скачано',
++                'Глав на телефоне',
++                downloaded,
++                ref.read(downloadedBadgeProvider.notifier).update,
++                scheme.tertiary,
++              ),
++              option(
++                'sources',
++                'Источники',
++                'Объединено в карточке',
++                sources,
++                ref.read(sourcesBadgeProvider.notifier).update,
++                scheme.inverseSurface,
++              ),
++              if (onDeviceShown)
++                option(
++                  'onDevice',
++                  'На устройстве',
++                  null,
++                  onDevice,
++                  ref.read(onDeviceBadgeProvider.notifier).update,
++                  scheme.secondaryContainer,
++                ),
++            ],
++          ),
++        if (tab.value == 1)
++          SettingsGroupCard(
++            children: [
++              option(
++                'progress',
++                'Прочитано / всего',
++                null,
++                sync.showProgress,
++                (v) => sync.setOption('progress', v),
++                scheme.onSurfaceVariant,
++              ),
++              option(
++                'translation',
++                'Статус перевода',
++                null,
++                sync.showTranslation,
++                (v) => sync.setOption('translation', v),
++                translationColor('Продолжается'),
++              ),
++              option(
++                'shelf',
++                'Раздел закладок',
++                null,
++                sync.showShelf,
++                (v) => sync.setOption('shelf', v),
++                scheme.onSurface,
++              ),
++              flag('reverse', 'Прогресс слева'),
++              flag('dotFirst', 'Круг у края карточки'),
++              flag('shelfRight', 'Раздел справа'),
++            ],
++          ),
++        if (tab.value == 2)
++          SettingsGroupCard(
++            children: [
++              choices('size', 'Размер', ['Мелкий', 'Средний', 'Крупный'], 1),
++              choices('shape', 'Форма', ['Полоска', 'Раздельно'], 0),
++              flag('icons', 'Иконки у чисел', initial: true),
++              flag('hideZero', 'Скрыть нулевые значения'),
++              flag('hideSingle', 'Скрыть один источник'),
++              ListTile(
++                title: const Text('Сбросить цвета и стиль'),
++                onTap: () async {
++                  final yes = await showDialog<bool>(
++                    context: context,
++                    builder: (ctx) => AlertDialog(
++                      title: const Text('Сбросить оформление?'),
++                      content: const Text(
++                        'Положение и видимость значков сохранятся.',
+                       ),
+-                      alignment: AlignmentDirectional.topStart,
+-                      padding: kCoverBadgeInsets,
+-                      child: AnimatedSwitcher(
+-                        duration: context.motionDuration(
+-                          const Duration(milliseconds: 420),
++                      actions: [
++                        TextButton(
++                          onPressed: () => Navigator.pop(ctx, false),
++                          child: const Text('Отмена'),
+                         ),
+-                        switchInCurve: context.motionCurve(Curves.elasticOut),
+-                        transitionBuilder: (child, animation) =>
+-                            ScaleTransition(
+-                              alignment: Alignment.topLeft,
+-                              scale: animation,
+-                              child: child,
+-                            ),
+-                        child: KeyedSubtree(
+-                          key: ValueKey(key),
+-                          child: MangaBadgePreview(
+-                            unread: unreadMode.isVisible,
+-                            unreadAsDot: unreadMode == UnreadBadgeMode.dot,
+-                            downloaded: downloaded,
+-                            onDevice: onDevice,
+-                            sources: sources,
+-                          ),
++                        TextButton(
++                          onPressed: () => Navigator.pop(ctx, true),
++                          child: const Text('Сбросить'),
++                        ),
++                      ],
++                    ),
++                  );
++                  if (yes == true && context.mounted) sync.resetDesign();
++                },
++              ),
++            ],
++          ),
++        Padding(
++          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
++          child: TextButton.icon(
++            key: const ValueKey('edit-colors'),
++            icon: const Icon(Icons.palette_outlined),
++            label: const Text('Цвета и значения'),
++            onPressed: () => Navigator.of(context).push(
++              MaterialPageRoute<void>(
++                builder: (_) => _BadgeColors(onDevice: onDeviceShown),
++              ),
++            ),
++          ),
++        ),
++      ],
++    );
++  }
++}
++
++class _BadgeTabs extends StatelessWidget {
++  const _BadgeTabs({
++    required this.items,
++    required this.selected,
++    required this.choose,
++  });
++  final List<String> items;
++  final int selected;
++  final ValueChanged<int> choose;
++  @override
++  Widget build(BuildContext context) {
++    final scheme = Theme.of(context).colorScheme;
++    return Container(
++      padding: const EdgeInsets.all(3),
++      decoration: BoxDecoration(
++        color: scheme.surfaceContainerHighest,
++        borderRadius: BorderRadius.circular(14),
++      ),
++      child: Row(
++        children: [
++          for (int i = 0; i < items.length; i++)
++            Expanded(
++              child: Semantics(
++                selected: selected == i,
++                button: true,
++                child: GestureDetector(
++                  behavior: HitTestBehavior.opaque,
++                  onTap: () => choose(i),
++                  child: AnimatedContainer(
++                    duration: const Duration(milliseconds: 140),
++                    height: 38,
++                    alignment: Alignment.center,
++                    decoration: BoxDecoration(
++                      color: selected == i
++                          ? scheme.primary
++                          : Colors.transparent,
++                      borderRadius: BorderRadius.circular(11),
++                    ),
++                    child: FittedBox(
++                      fit: BoxFit.scaleDown,
++                      child: Text(
++                        items[i],
++                        style: TextStyle(
++                          fontSize: 14,
++                          fontWeight: FontWeight.w600,
++                          color: selected == i
++                              ? scheme.onPrimary
++                              : scheme.onSurfaceVariant,
+                         ),
+                       ),
+                     ),
+@@ -564,52 +841,280 @@ class _BadgesPage extends ConsumerWidget {
+                 ),
+               ),
+             ),
++        ],
++      ),
++    );
++  }
++}
++
++class _BadgeColors extends ConsumerWidget {
++  const _BadgeColors({required this.onDevice});
++  final bool onDevice;
++  @override
++  Widget build(BuildContext context, WidgetRef ref) {
++    final sync = ref.watch(reSyncProvider);
++    final scheme = Theme.of(context).colorScheme;
++    Widget row(
++      String id,
++      String name,
++      Color base, {
++      String? hint,
++      IconData? icon,
++    }) {
++      final color = Color(sync.colors[id] ?? base.toARGB32());
++      return ListTile(
++        key: ValueKey('paint-$id'),
++        title: Text(name),
++        subtitle: hint == null ? null : Text(hint),
++        leading: Container(
++          width: 34,
++          height: 34,
++          decoration: BoxDecoration(
++            color: color,
++            shape: BoxShape.circle,
++            border: Border.all(color: scheme.outlineVariant),
+           ),
++          child: icon == null
++              ? null
++              : Icon(
++                  icon,
++                  color: color.computeLuminance() > .179
++                      ? Colors.black
++                      : Colors.white,
++                  size: 19,
++                ),
+         ),
+-        const SizedBox(height: 26),
++        trailing: const SettingsChevron(),
++        onTap: () async {
++          final value = await showDialog<int>(
++            context: context,
++            builder: (_) => _ColorDialog(name, color),
++          );
++          if (value != null && context.mounted)
++            sync.paint(id, value < 0 ? null : value);
++        },
++      );
++    }
++
++    return SettingsListPage(
++      title: 'Цвета и значения',
++      children: [
++        SettingsGroupHeading(label: 'На обложке', first: true),
+         SettingsGroupCard(
+           children: [
+-            CompactSwitchListTile(
+-              title: Text(context.l10n.unread),
+-              subtitle: Text(context.l10n.badgeUnreadSubtitle),
+-              value: unreadMode.isVisible,
+-              onChanged: (on) => ref
+-                  .read(unreadBadgeStyleProvider.notifier)
+-                  .update(
+-                    on
+-                        ? (unreadMode.isVisible
+-                              ? unreadMode
+-                              : UnreadBadgeMode.count)
+-                        : UnreadBadgeMode.hidden,
+-                  ),
++            row(
++              'sources',
++              'Источники',
++              badgeBase('sources', scheme),
++              hint: 'Сколько источников объединено у тайтла',
++              icon: FluentIcons.layer_24_filled,
++            ),
++            row(
++              'unread',
++              'Осталось прочитать',
++              badgeBase('unread', scheme),
++              hint: 'Всего минус прочитанные. При 141 из 225 осталось 84.',
++              icon: Icons.menu_book_rounded,
++            ),
++            row(
++              'downloaded',
++              'Скачано',
++              badgeBase('downloaded', scheme),
++              hint: 'Сколько глав сохранено на телефоне',
++              icon: Icons.download_rounded,
+             ),
+-            CompactSwitchListTile(
+-              title: Text(context.l10n.downloaded),
+-              subtitle: Text(context.l10n.badgeDownloadedSubtitle),
+-              value: downloaded,
+-              onChanged: ref.read(downloadedBadgeProvider.notifier).update,
++            if (onDevice)
++              row(
++                'onDevice',
++                'На устройстве',
++                badgeBase('onDevice', scheme),
++                icon: FluentIcons.phone_24_regular,
++              ),
++          ],
++        ),
++        SettingsGroupHeading(label: 'Под обложкой'),
++        SettingsGroupCard(
++          children: [
++            row(
++              'progress',
++              'Прочитано / всего',
++              scheme.onSurfaceVariant,
++              hint: 'Прочерк означает, что данных пока нет.',
+             ),
+-            if (onDeviceShown)
+-              CompactSwitchListTile(
+-                title: Text(context.l10n.onDevice),
+-                subtitle: Text(context.l10n.badgeOnDeviceSubtitle),
+-                value: onDevice,
+-                onChanged: ref.read(onDeviceBadgeProvider.notifier).update,
++            row('shelf', 'Раздел закладок', scheme.onSurface),
++          ],
++        ),
++        SettingsGroupHeading(label: 'Статус перевода'),
++        SettingsGroupCard(
++          children: [
++            for (final name in [
++              'Продолжается',
++              'Закончен',
++              'Заморожен',
++              'Нет переводчика',
++              'Не переводится (лицензировано)',
++              'Нет данных',
++            ])
++              row(
++                'status.${name == 'Нет данных' ? '' : name}',
++                name,
++                translationColor(name),
+               ),
+-            CompactSwitchListTile(
+-              title: Text(LibraryBadge.sources.toLocale(context)),
+-              subtitle: Text(
+-                localText(
+-                  context,
+-                  'How many sources a combined series has',
+-                  'Berapa source yang digabung dalam satu seri',
++          ],
++        ),
++      ],
++    );
++  }
++}
++
++class _ColorDialog extends StatefulWidget {
++  const _ColorDialog(this.name, this.color);
++  final String name;
++  final Color color;
++  @override
++  State<_ColorDialog> createState() => _ColorDialogState();
++}
++
++class _ColorDialogState extends State<_ColorDialog> {
++  late int rgb = widget.color.toARGB32() & 0xffffff;
++  String get hex => rgb.toRadixString(16).padLeft(6, '0').toUpperCase();
++  late final field = TextEditingController(text: hex);
++  bool invalid = false;
++  @override
++  void dispose() {
++    field.dispose();
++    super.dispose();
++  }
++
++  void pick(int next) => setState(() {
++    rgb = next;
++    invalid = false;
++    field.text = hex;
++  });
++  @override
++  Widget build(BuildContext context) {
++    final color = Color(0xff000000 | rgb);
++    return AlertDialog(
++      title: Text(widget.name),
++      scrollable: true,
++      content: SizedBox(
++        width: 280,
++        child: Column(
++          mainAxisSize: MainAxisSize.min,
++          children: [
++            Container(
++              height: 48,
++              alignment: Alignment.center,
++              decoration: BoxDecoration(
++                color: color,
++                borderRadius: BorderRadius.circular(14),
++              ),
++              child: Text(
++                '#$hex',
++                style: TextStyle(
++                  color: color.computeLuminance() > .179
++                      ? Colors.black
++                      : Colors.white,
++                  fontWeight: FontWeight.w600,
+                 ),
+               ),
+-              value: sources,
+-              onChanged: ref.read(sourcesBadgeProvider.notifier).update,
++            ),
++            const SizedBox(height: 12),
++            Wrap(
++              spacing: 4,
++              runSpacing: 4,
++              children: [
++                for (final value in [
++                  0xffffff,
++                  0xcab4fa,
++                  0xed81ba,
++                  0xff5858,
++                  0xffa442,
++                  0xffda60,
++                  0x33c886,
++                  0x39bbcc,
++                  0x488dff,
++                  0x252535,
++                ])
++                  GestureDetector(
++                    key: ValueKey('swatch-$value'),
++                    onTap: () => pick(value),
++                    child: Container(
++                      width: 38,
++                      height: 38,
++                      decoration: BoxDecoration(
++                        shape: BoxShape.circle,
++                        color: Color(0xff000000 | value),
++                        border: Border.all(
++                          color: Theme.of(context).colorScheme.outlineVariant,
++                        ),
++                      ),
++                      child: rgb == value
++                          ? Icon(
++                              Icons.check,
++                              color: color.computeLuminance() > .179
++                                  ? Colors.black
++                                  : Colors.white,
++                            )
++                          : null,
++                    ),
++                  ),
++              ],
++            ),
++            for (final shift in [16, 8, 0])
++              Row(
++                children: [
++                  Text(switch (shift) {
++                    16 => 'R',
++                    8 => 'G',
++                    _ => 'B',
++                  }),
++                  Expanded(
++                    child: Slider(
++                      value: ((rgb >> shift) & 255).toDouble(),
++                      max: 255,
++                      divisions: 255,
++                      onChanged: (v) =>
++                          pick((rgb & ~(255 << shift)) | (v.round() << shift)),
++                    ),
++                  ),
++                  SizedBox(width: 32, child: Text('${(rgb >> shift) & 255}')),
++                ],
++              ),
++            TextField(
++              controller: field,
++              key: const ValueKey('hex-color'),
++              decoration: InputDecoration(
++                labelText: 'HEX',
++                prefixText: '#',
++                errorText: invalid ? 'Введите 6 символов от 0 до F' : null,
++              ),
++              onChanged: (text) {
++                final raw = text.trim().replaceFirst(RegExp(r'^#'), '');
++                setState(() {
++                  invalid = !RegExp(r'^[a-fA-F0-9]{6}$').hasMatch(raw);
++                  if (!invalid) rgb = int.parse(raw, radix: 16);
++                });
++              },
+             ),
+           ],
+         ),
++      ),
++      actions: [
++        TextButton(
++          onPressed: () => Navigator.pop(context, -1),
++          child: const Text('Сбросить'),
++        ),
++        TextButton(
++          onPressed: () => Navigator.pop(context),
++          child: const Text('Отмена'),
++        ),
++        FilledButton(
++          onPressed: invalid
++              ? null
++              : () => Navigator.pop(context, 0xff000000 | rgb),
++          child: const Text('Готово'),
++        ),
+       ],
+     );
+   }
+diff --git a/lib/src/widgets/manga_cover/grid/cover_grid_columns.dart b/lib/src/widgets/manga_cover/grid/cover_grid_columns.dart
+index 7adaaf2..b62c236 100644
+--- a/lib/src/widgets/manga_cover/grid/cover_grid_columns.dart
++++ b/lib/src/widgets/manga_cover/grid/cover_grid_columns.dart
+@@ -17,11 +17,11 @@ int iosAutoColumns(double width) => max(2, (width / 190).floor());
+ /// The most Items per row the setting offers.
+ const kMaxCoverGridColumns = 10;
+ 
+-/// Items per row until the reader changes it: 2 upright and 5 sideways on a
++/// Items per row until the reader changes it: 3 upright and 5 sideways on a
+ /// phone; on a tablet or a window, as many 190-wide cards as fit.
+ int defaultCoverGridColumns(BuildContext context, {required bool landscape}) {
+   final size = MediaQuery.sizeOf(context);
+-  if (size.shortestSide < 600) return landscape ? 5 : 2;
++  if (size.shortestSide < 600) return landscape ? 5 : 3;
+   return iosAutoColumns(landscape ? size.longestSide : size.shortestSide);
+ }
+ 
+diff --git a/lib/src/widgets/manga_cover/grid/manga_cover_grid_tile.dart b/lib/src/widgets/manga_cover/grid/manga_cover_grid_tile.dart
+index 6e8327e..2592674 100644
+--- a/lib/src/widgets/manga_cover/grid/manga_cover_grid_tile.dart
++++ b/lib/src/widgets/manga_cover/grid/manga_cover_grid_tile.dart
+@@ -414,9 +414,31 @@ class _MangaCoverGridTileState extends State<MangaCoverGridTile> {
+               child: MangaBadgesRow(
+                 manga: widget.manga!,
+                 showCountBadges: widget.showCountBadges,
++                bottom: widget.showCountBadges ? false : null,
+                 padding: kCoverBadgeInsets,
+               ),
+             ),
++          if (widget.showBadges &&
++              widget.showCountBadges &&
++              widget.manga != null &&
++              (widget.badgeCountOverride ?? 0) <= 0)
++            Positioned(
++              left: 0,
++              right: 0,
++              bottom: _overlayTitle
++                  ? 56
++                  : widget.onContinueReading != null && !widget.selected
++                  ? 48
++                  : 8,
++              child: IgnorePointer(
++                child: MangaBadgesRow(
++                  manga: widget.manga!,
++                  showCountBadges: true,
++                  bottom: true,
++                  padding: const EdgeInsets.symmetric(horizontal: 8),
++                ),
++              ),
++            ),
+           if (widget.selected && widget.showSelectedCheck)
+             Positioned(
+               top: 4,
+diff --git a/lib/src/widgets/manga_cover/widgets/badge_editor.dart b/lib/src/widgets/manga_cover/widgets/badge_editor.dart
+new file mode 100644
+index 0000000..b48af3e
+--- /dev/null
++++ b/lib/src/widgets/manga_cover/widgets/badge_editor.dart
+@@ -0,0 +1,284 @@
++// Mozilla Public License 2.0, https://mozilla.org/MPL/2.0/
++import 'package:flutter/gestures.dart' show EagerGestureRecognizer;
++import 'package:material_ui/material_ui.dart';
++
++import 'manga_badges.dart';
++
++class BadgeEditor extends StatefulWidget {
++  const BadgeEditor({
++    super.key,
++    required this.positions,
++    this.palette = const {},
++    required this.move,
++    required this.samples,
++    this.caption,
++    this.reorder,
++  });
++  final Map<String, int> positions;
++  final Map<String, int> palette;
++  final Map<String, String> samples;
++  final void Function(String, int) move;
++  final Widget? caption;
++  final ValueChanged<String>? reorder;
++  @override
++  State<BadgeEditor> createState() => _BadgeEditorState();
++}
++
++class _BadgeEditorState extends State<BadgeEditor> {
++  final surface = GlobalKey();
++  int? pointer;
++  String? selected;
++  Offset? drag, origin;
++  int? target;
++  static const corners = [
++    Alignment.topLeft,
++    Alignment.topRight,
++    Alignment.bottomLeft,
++    Alignment.bottomRight,
++  ];
++  static const labels = [
++    'Сверху слева',
++    'Сверху справа',
++    'Снизу слева',
++    'Снизу справа',
++  ];
++  String name(String id) => switch (id) {
++    'sources' => 'Источники',
++    'unread' => 'Не прочитано',
++    'downloaded' => 'Загружено',
++    _ => 'На устройстве',
++  };
++  void move(PointerEvent e) {
++    if (pointer != e.pointer || origin == null) return;
++    final box = surface.currentContext?.findRenderObject();
++    if (box is! RenderBox || !box.hasSize) return;
++    if (drag == null && (e.position - origin!).distance < 5) return;
++    final point = box.globalToLocal(e.position);
++    setState(() {
++      drag = point;
++      target = (Offset.zero & box.size).inflate(20).contains(point)
++          ? (point.dy >= box.size.height / 2 ? 2 : 0) +
++                (point.dx >= box.size.width / 2 ? 1 : 0)
++          : null;
++    });
++  }
++
++  void finish(PointerEvent e, bool accept) {
++    if (e.pointer != pointer) return;
++    if (accept) move(e);
++    final corner = target, id = selected;
++    setState(() {
++      pointer = null;
++      drag = null;
++      target = null;
++      origin = null;
++    });
++    if (accept &&
++        corner != null &&
++        id != null &&
++        widget.positions.containsKey(id))
++      widget.move(id, corner);
++  }
++
++  Widget handle(String id) => Expanded(
++    flex: id == 'sources' ? 16 : 10,
++    child: Semantics(
++      label: name(id),
++      button: true,
++      onTap: () => setState(() => selected = id),
++      child: RawGestureDetector(
++        gestures: {
++          EagerGestureRecognizer:
++              GestureRecognizerFactoryWithHandlers<EagerGestureRecognizer>(
++                () => EagerGestureRecognizer(),
++                (_) {},
++              ),
++        },
++        child: Listener(
++          key: ValueKey('move-$id'),
++          behavior: HitTestBehavior.opaque,
++          onPointerDown: (e) {
++            if (pointer != null) return;
++            setState(() {
++              pointer = e.pointer;
++              selected = id;
++              origin = e.position;
++            });
++          },
++          onPointerMove: move,
++          onPointerCancel: (e) => finish(e, false),
++          onPointerUp: (e) => finish(e, true),
++          child: const SizedBox.expand(),
++        ),
++      ),
++    ),
++  );
++  @override
++  Widget build(BuildContext context) {
++    final colors = Theme.of(context).colorScheme;
++    final active = widget.positions.containsKey(selected)
++        ? selected
++        : widget.positions.keys.firstOrNull;
++    final dot = widget.samples['unread'] == '●';
++    List<String> group(int i) => [
++      for (final e in widget.positions.entries)
++        if (e.value == i) e.key,
++    ];
++    Widget strip(int i) {
++      final ids = group(i);
++      if (ids.isEmpty) return const SizedBox.shrink();
++      final both = group(i ^ 1).isNotEmpty;
++      return Positioned(
++        top: i < 2 ? 0 : null,
++        bottom: i >= 2 ? 0 : null,
++        left: i.isEven ? 6 : null,
++        right: i.isOdd ? 6 : null,
++        child: ConstrainedBox(
++          constraints: BoxConstraints(maxWidth: both ? 77 : 156),
++          child: Stack(
++            children: [
++              SizedBox(
++                height: 44,
++                child: FittedBox(
++                  fit: BoxFit.scaleDown,
++                  child: EditorStrip(
++                    ids,
++                    right: i.isOdd,
++                    dot: dot,
++                    palette: widget.palette,
++                    samples: widget.samples,
++                  ),
++                ),
++              ),
++              Positioned.fill(
++                child: Row(
++                  textDirection: TextDirection.ltr,
++                  children: [for (final id in ids) handle(id)],
++                ),
++              ),
++            ],
++          ),
++        ),
++      );
++    }
++
++    return Container(
++      margin: const EdgeInsets.symmetric(horizontal: 16),
++      padding: const EdgeInsets.fromLTRB(12, 14, 12, 8),
++      decoration: BoxDecoration(
++        color: Theme.of(context).cardTheme.color ?? colors.surfaceContainer,
++        borderRadius: BorderRadius.circular(26),
++      ),
++      child: Column(
++        children: [
++          Container(
++            width: 170,
++            height: 230,
++            clipBehavior: Clip.antiAlias,
++            decoration: BoxDecoration(
++              color: colors.primaryContainer,
++              borderRadius: BorderRadius.circular(12),
++            ),
++            child: Stack(
++              key: surface,
++              fit: StackFit.expand,
++              children: [
++                if (target case final i?)
++                  Align(
++                    alignment: corners[i],
++                    child: FractionallySizedBox(
++                      widthFactor: .5,
++                      heightFactor: .5,
++                      child: ColoredBox(
++                        color: colors.primary.withValues(alpha: .24),
++                      ),
++                    ),
++                  ),
++                for (int i = 0; i < 4; i++) strip(i),
++                if (drag case final p?)
++                  if (active != null)
++                    Positioned(
++                      left: (p.dx - 12).clamp(0, 130).toDouble(),
++                      top: (p.dy - 24).clamp(0, 202).toDouble(),
++                      child: IgnorePointer(
++                        child: EditorStrip(
++                          [active],
++                          right: false,
++                          dot: dot,
++                          palette: widget.palette,
++                          samples: widget.samples,
++                        ),
++                      ),
++                    ),
++              ],
++            ),
++          ),
++          if (widget.caption != null)
++            SizedBox(width: 170, child: widget.caption),
++          const Divider(),
++          if (active != null) ...[
++            Row(
++              children: [
++                Expanded(
++                  child: Text(
++                    name(active),
++                    style: Theme.of(context).textTheme.labelLarge,
++                    maxLines: 2,
++                    overflow: TextOverflow.ellipsis,
++                  ),
++                ),
++                for (int i = 0; i < 4; i++)
++                  Tooltip(
++                    message: labels[i],
++                    child: Semantics(
++                      button: true,
++                      selected: widget.positions[active] == i,
++                      child: GestureDetector(
++                        key: ValueKey('corner-$i'),
++                        behavior: HitTestBehavior.opaque,
++                        onTap: () => widget.move(active, i),
++                        child: SizedBox.square(
++                          dimension: 40,
++                          child: Center(
++                            child: Container(
++                              width: 30,
++                              height: 30,
++                              alignment: corners[i],
++                              padding: const EdgeInsets.all(5),
++                              decoration: BoxDecoration(
++                                color: widget.positions[active] == i
++                                    ? colors.primary
++                                    : colors.surfaceContainerHighest,
++                                borderRadius: BorderRadius.circular(9),
++                              ),
++                              child: Container(
++                                width: 10,
++                                height: 7,
++                                decoration: BoxDecoration(
++                                  color: widget.positions[active] == i
++                                      ? colors.onPrimary
++                                      : colors.onSurfaceVariant,
++                                  borderRadius: BorderRadius.circular(2),
++                                ),
++                              ),
++                            ),
++                          ),
++                        ),
++                      ),
++                    ),
++                  ),
++              ],
++            ),
++            if (widget.reorder != null &&
++                group(widget.positions[active]!).length > 1)
++              TextButton(
++                onPressed: () => widget.reorder!(active),
++                child: const Text('Сдвинуть в группе'),
++              ),
++          ] else
++            const Text('Счётчики выключены'),
++        ],
++      ),
++    );
++  }
++}
+diff --git a/lib/src/widgets/manga_cover/widgets/manga_badges.dart b/lib/src/widgets/manga_cover/widgets/manga_badges.dart
+index 60d3099..b957273 100644
+--- a/lib/src/widgets/manga_cover/widgets/manga_badges.dart
++++ b/lib/src/widgets/manga_cover/widgets/manga_badges.dart
+@@ -15,6 +15,8 @@ import '../../../features/library/presentation/library/controller/source_groups.
+ import '../../../features/manga_book/domain/manga/manga_model.dart';
+ import '../../../features/manga_book/domain/manga/source_group.dart';
+ import '../../../features/offline/data/offline_download_providers.dart';
++import '../../../features/local_collection/data/local_library_bridge.dart';
++import '../../../features/local_collection/data/remanga_sync.dart';
+ import '../../../utils/extensions/custom_extensions.dart';
+ import '../../../utils/misc/language_flag.dart';
+ import '../../../utils/motion/reduce_motion.dart';
+@@ -68,8 +70,10 @@ class MangaBadgesRow extends ConsumerWidget {
+     required this.manga,
+     this.showCountBadges = false,
+     this.padding,
++    this.bottom,
+   });
+   final MangaDto manga;
++  final bool? bottom;
+ 
+   /// False shows only the library marker; true uses the configured library badge set.
+   final bool showCountBadges;
+@@ -105,6 +109,21 @@ class MangaBadgesRow extends ConsumerWidget {
+       );
+     }
+ 
++    final localLibrary = ref.watch(localLibraryActiveProvider);
++    final book = localLibrary
++        ? ref.watch(
++            localLibraryIndexProvider.select(
++              (index) => index.value?.series[manga.id],
++            ),
++          )
++        : null;
++    final progress = book == null
++        ? null
++        : ref.watch(reSyncProvider.select((s) => s.progress(book)));
++    final unknown = book != null && progress?.left == null;
++    final remaining =
++        progress?.left ?? manga.user.unreadCount.getValueOnNullOrNegative();
++    final palette = ref.watch(reSyncProvider.select((s) => s.colors));
+     final layout = ref.watch(libraryBadgeLayoutProvider);
+     final unreadMode =
+         ref.watch(unreadBadgeStyleProvider) ?? UnreadBadgeMode.count;
+@@ -135,33 +154,48 @@ class MangaBadgesRow extends ConsumerWidget {
+     _Segment? segmentFor(LibraryBadge badge) {
+       switch (badge) {
+         case LibraryBadge.sources:
+-          return sources == null
+-              ? null
+-              : _sourcesSegment(sources, scheme, height);
++          if (!ref.watch(sourcesBadgeProvider).ifNull()) return null;
++          if (sources == null && !localLibrary) return null;
++          if (palette['hideSingle'] == 1 && (sources ?? 1) == 1) return null;
++          return counterSegment(
++            'sources',
++            '${sources ?? 1}',
++            scheme,
++            height,
++            palette,
++          );
+         case LibraryBadge.unread:
++          if (!unknown && remaining == 0 && palette['hideZero'] == 1)
++            return null;
+           if (!unreadMode.isVisible ||
+-              !manga.user.unreadCount.isGreaterThan(0)) {
++              ((!localLibrary || unreadMode == UnreadBadgeMode.dot) &&
++                  remaining <= 0))
+             return null;
+-          }
+-          return unreadMode == UnreadBadgeMode.dot
+-              ? _plainSegment(scheme.primary, height)
+-              : _textSegment(
+-                  '${manga.user.unreadCount.getValueOnNullOrNegative()}',
+-                  scheme.primary,
+-                  scheme.onPrimary,
+-                );
++          return counterSegment(
++            'unread',
++            unknown ? '–' : '$remaining',
++            scheme,
++            height,
++            palette,
++            dot: unreadMode == UnreadBadgeMode.dot,
++          );
+         case LibraryBadge.downloaded:
+-          if (!downloadedBadge || !manga.user.downloadCount.isGreaterThan(0)) {
++          if (palette['hideZero'] == 1 &&
++              !manga.user.downloadCount.isGreaterThan(0))
+             return null;
+-          }
+-          return _textSegment(
++          if (!downloadedBadge ||
++              (!localLibrary && !manga.user.downloadCount.isGreaterThan(0)))
++            return null;
++          return counterSegment(
++            'downloaded',
+             '${manga.user.downloadCount.getValueOnNullOrNegative()}',
+-            scheme.tertiary,
+-            scheme.onTertiary,
++            scheme,
++            height,
++            palette,
+           );
+         case LibraryBadge.onDevice:
+           if (!onDevice) return null;
+-          return _onDeviceSegment(scheme, height);
++          return counterSegment('onDevice', '', scheme, height, palette);
+         case LibraryBadge.language:
+           if (!languageBadge || langCode == null || isLocal) return null;
+           return langFlag != null
+@@ -206,9 +240,14 @@ class MangaBadgesRow extends ConsumerWidget {
+       }
+     }
+ 
++    final lower = bottom == null
++        ? const <String>{}
++        : ref.watch(reSyncProvider.select((s) => s.bottomBadges));
+     final left = <_Segment>[];
+     final right = <_Segment>[];
+     for (final placement in layout) {
++      if (bottom != null && lower.contains(placement.badge.id) != bottom)
++        continue;
+       final segment = segmentFor(placement.badge);
+       if (segment == null) continue;
+       (placement.side == BadgeSide.left ? left : right).add(segment);
+@@ -216,11 +255,13 @@ class MangaBadgesRow extends ConsumerWidget {
+     if (left.isEmpty && right.isEmpty) return const SizedBox.shrink();
+ 
+     final leftStrip = _BadgeStrip(
++      design: palette,
+       segments: left,
+       side: BadgeSide.left,
+       height: height,
+     );
+     final rightStrip = _BadgeStrip(
++      design: palette,
+       segments: right,
+       side: BadgeSide.right,
+       height: height,
+@@ -243,16 +284,26 @@ class MangaBadgesRow extends ConsumerWidget {
+               ],
+             );
+           }
+-          // Cap each cluster at half the cover width so clipping handles narrow cells.
++          if (left.isEmpty || right.isEmpty) {
++            return Align(
++              alignment: left.isNotEmpty
++                  ? Alignment.topLeft
++                  : Alignment.topRight,
++              child: FittedBox(
++                fit: BoxFit.scaleDown,
++                child: left.isNotEmpty ? leftStrip : rightStrip,
++              ),
++            );
++          }
+           return Row(
+             mainAxisAlignment: MainAxisAlignment.spaceBetween,
+             textDirection: _kPhysical,
+             children: [
+               Flexible(
+-                child: left.isEmpty ? const SizedBox.shrink() : leftStrip,
++                child: FittedBox(fit: BoxFit.scaleDown, child: leftStrip),
+               ),
+               Flexible(
+-                child: right.isEmpty ? const SizedBox.shrink() : rightStrip,
++                child: FittedBox(fit: BoxFit.scaleDown, child: rightStrip),
+               ),
+             ],
+           );
+@@ -272,31 +323,6 @@ _Segment _textSegment(String text, Color background, Color foreground) => (
+   fill: false,
+ );
+ 
+-_Segment _sourcesSegment(int count, ColorScheme scheme, double height) => (
+-  decoration: BoxDecoration(color: scheme.inverseSurface),
+-  child: Row(
+-    mainAxisSize: MainAxisSize.min,
+-    children: [
+-      Icon(
+-        FluentIcons.layer_24_filled,
+-        color: scheme.onInverseSurface,
+-        size: height * .6,
+-      ),
+-      const SizedBox(width: 3),
+-      Text('$count', style: coverBadgeText(scheme.onInverseSurface)),
+-    ],
+-  ),
+-  fill: false,
+-);
+-
+-/// A quiet phone glyph: chapters of this title are saved on this device.
+-_Segment _onDeviceSegment(ColorScheme scheme, double height) => _iconSegment(
+-  FluentIcons.phone_24_regular,
+-  scheme.secondaryContainer,
+-  scheme.onSecondaryContainer,
+-  height,
+-);
+-
+ _Segment _iconSegment(
+   IconData icon,
+   Color background,
+@@ -317,11 +343,13 @@ _Segment _plainSegment(Color background, double height) => (
+ class _BadgeStrip extends StatelessWidget {
+   const _BadgeStrip({
+     required this.segments,
++    this.design = const {},
+     required this.side,
+     required this.height,
+   });
+ 
+   final List<_Segment> segments;
++  final Map<String, int> design;
+   final BadgeSide side;
+   final double height;
+ 
+@@ -332,6 +360,39 @@ class _BadgeStrip extends StatelessWidget {
+   Widget build(BuildContext context) {
+     if (segments.isEmpty) return const SizedBox.shrink();
+ 
++    final scale = switch (design['size']) {
++      0 => .82,
++      2 => 1.15,
++      _ => 1.0,
++    };
++    final body = shape();
++    return scale == 1
++        ? body
++        : SizedBox(
++            height: height * scale,
++            child: FittedBox(fit: BoxFit.fitHeight, child: body),
++          );
++  }
++
++  Widget shape() {
++    if (design['shape'] == 1)
++      return Row(
++        mainAxisSize: MainAxisSize.min,
++        textDirection: _kPhysical,
++        children: [
++          for (final segment in segments)
++            Padding(
++              padding: const EdgeInsets.symmetric(horizontal: 1),
++              child: ClipRRect(
++                borderRadius: BorderRadius.circular(height / 2),
++                child: SizedBox(
++                  height: height,
++                  child: _cell(segment, isFirst: true, isLast: true),
++                ),
++              ),
++            ),
++        ],
++      );
+     if (segments.length == 1) {
+       return ClipRRect(
+         borderRadius: BorderRadius.circular(_kBadgeRadius),
+@@ -576,7 +637,7 @@ class MangaBadge extends StatelessWidget {
+ /// The cover's badges with sample numbers, so badge settings show exactly
+ /// what library covers carry: counts top-left, the on-device check
+ /// top-right.
+-class MangaBadgePreview extends StatelessWidget {
++class MangaBadgePreview extends ConsumerWidget {
+   const MangaBadgePreview({
+     super.key,
+     required this.unread,
+@@ -593,43 +654,162 @@ class MangaBadgePreview extends StatelessWidget {
+   final bool unreadAsDot;
+ 
+   @override
+-  Widget build(BuildContext context) {
++  Widget build(BuildContext context, WidgetRef ref) {
+     final scheme = context.theme.colorScheme;
+     final height = _stripHeight(context);
+-    final counts = <_Segment>[
+-      if (sources) _sourcesSegment(2, scheme, height),
++    final palette = ref.watch(reSyncProvider.select((s) => s.colors));
++    final samples = <LibraryBadge, _Segment>{
++      if (sources)
++        LibraryBadge.sources: counterSegment(
++          'sources',
++          '2',
++          scheme,
++          height,
++          palette,
++        ),
+       if (unread)
+-        unreadAsDot
+-            ? _plainSegment(scheme.primary, height)
+-            : _textSegment('3', scheme.primary, scheme.onPrimary),
+-      if (downloaded) _textSegment('5', scheme.tertiary, scheme.onTertiary),
+-    ];
+-    return ExcludeSemantics(
+-      child: AnimatedSize(
+-        duration: context.reduceMotion
+-            ? Duration.zero
+-            : const Duration(milliseconds: 160),
+-        child: Row(
+-          mainAxisSize: MainAxisSize.min,
+-          textDirection: _kPhysical,
+-          children: [
+-            if (counts.isEmpty && !onDevice) SizedBox(height: height),
+-            if (counts.isNotEmpty)
+-              _BadgeStrip(
+-                segments: counts,
+-                side: BadgeSide.left,
+-                height: height,
+-              ),
+-            if (counts.isNotEmpty && onDevice) const SizedBox(width: 6),
+-            if (onDevice)
+-              _BadgeStrip(
+-                segments: [_onDeviceSegment(scheme, height)],
+-                side: BadgeSide.right,
+-                height: height,
+-              ),
+-          ],
++        LibraryBadge.unread: counterSegment(
++          'unread',
++          '3',
++          scheme,
++          height,
++          palette,
++          dot: unreadAsDot,
+         ),
++      if (downloaded)
++        LibraryBadge.downloaded: counterSegment(
++          'downloaded',
++          '5',
++          scheme,
++          height,
++          palette,
++        ),
++      if (onDevice)
++        LibraryBadge.onDevice: counterSegment(
++          'onDevice',
++          '',
++          scheme,
++          height,
++          palette,
++        ),
++    };
++    final layout = ref.watch(libraryBadgeLayoutProvider);
++    Widget strip(BadgeSide side) => _BadgeStrip(
++      design: palette,
++      segments: [
++        for (final entry in layout)
++          if (entry.side == side && samples.containsKey(entry.badge))
++            samples[entry.badge]!,
++      ],
++      side: side,
++      height: height,
++    );
++    return ExcludeSemantics(
++      child: LayoutBuilder(
++        builder: (context, box) {
++          final left = strip(BadgeSide.left);
++          final right = strip(BadgeSide.right);
++          if (!box.hasBoundedWidth)
++            return Row(
++              mainAxisSize: MainAxisSize.min,
++              textDirection: _kPhysical,
++              children: [left, right],
++            );
++          return SizedBox(
++            height: height,
++            child: Row(
++              mainAxisAlignment: MainAxisAlignment.spaceBetween,
++              textDirection: _kPhysical,
++              children: [
++                Flexible(
++                  child: FittedBox(fit: BoxFit.scaleDown, child: left),
++                ),
++                Flexible(
++                  child: FittedBox(fit: BoxFit.scaleDown, child: right),
++                ),
++              ],
++            ),
++          );
++        },
+       ),
+     );
+   }
+ }
++
++/// The editor uses the library's real colors, glyphs, slants and typography.
++class EditorStrip extends StatelessWidget {
++  const EditorStrip(
++    this.ids, {
++    this.samples = const {},
++    this.palette = const {},
++    required this.right,
++    required this.dot,
++    super.key,
++  });
++  final List<String> ids;
++  final Map<String, String> samples;
++  final Map<String, int> palette;
++  final bool right, dot;
++  @override
++  Widget build(BuildContext context) {
++    final scheme = Theme.of(context).colorScheme;
++    final height = _stripHeight(context);
++    return _BadgeStrip(
++      design: palette,
++      side: right ? BadgeSide.right : BadgeSide.left,
++      height: height,
++      segments: [
++        for (final id in ids)
++          counterSegment(
++            id,
++            samples[id] ?? '',
++            scheme,
++            height,
++            palette,
++            dot: dot && id == 'unread',
++          ),
++      ],
++    );
++  }
++}
++
++Color badgeBase(String id, ColorScheme scheme) => switch (id) {
++  'sources' => scheme.inverseSurface,
++  'downloaded' => scheme.tertiary,
++  'onDevice' => scheme.secondaryContainer,
++  _ => scheme.primary,
++};
++
++_Segment counterSegment(
++  String id,
++  String text,
++  ColorScheme scheme,
++  double height,
++  Map<String, int> palette, {
++  bool dot = false,
++}) {
++  final bg = Color(palette[id] ?? badgeBase(id, scheme).toARGB32());
++  final fg = bg.computeLuminance() > .179 ? Colors.black : Colors.white;
++  if (dot) return _plainSegment(bg, height);
++  final icon = switch (id) {
++    'sources' => FluentIcons.layer_24_filled,
++    'downloaded' => Icons.download_rounded,
++    'onDevice' => FluentIcons.phone_24_regular,
++    _ => Icons.menu_book_rounded,
++  };
++  return (
++    decoration: BoxDecoration(color: bg),
++    fill: false,
++    child: Row(
++      mainAxisSize: MainAxisSize.min,
++      children: [
++        if (palette["icons"] != 0 || id == "onDevice")
++          Icon(icon, size: height * .6, color: fg),
++        if (id != 'onDevice') ...[
++          if (palette["icons"] != 0) const SizedBox(width: 2),
++          Text(text, style: coverBadgeText(fg)),
++        ],
++      ],
++    ),
++  );
++}
+diff --git a/test/src/features/settings/library_badges_page_test.dart b/test/src/features/settings/library_badges_page_test.dart
+index a18e23b..0eec0ab 100644
+--- a/test/src/features/settings/library_badges_page_test.dart
++++ b/test/src/features/settings/library_badges_page_test.dart
+@@ -6,15 +6,12 @@ import 'package:kuchie/src/features/settings/widgets/settings_group_card/setting
+ import 'package:kuchie/src/global_providers/global_providers.dart';
+ import 'package:kuchie/src/l10n/generated/app_localizations.dart';
+ import 'package:kuchie/src/utils/motion/motion_tier.dart';
+-import 'package:kuchie/src/widgets/manga_cover/widgets/manga_badges.dart';
++import 'package:kuchie/src/widgets/manga_cover/widgets/badge_editor.dart';
+ import 'package:material_ui/material_ui.dart';
+ import 'package:shared_preferences/shared_preferences.dart';
+ 
+-/// The Badges page's cover is a library cover at its real size, and its
+-/// badges are the library's own size, so three of them fit as they do on a
+-/// real cover.
+ void main() {
+-  testWidgets('the preview cover and badges are at their real size', (
++  testWidgets('open the actual iOS badges page, move a counter and reopen it', (
+     tester,
+   ) async {
+     tester.view.physicalSize = const Size(400, 900);
+@@ -47,17 +44,89 @@ void main() {
+     await tester.tap(find.text('Badges'));
+     await tester.pumpAndSettle();
+ 
+-    // Unread, Downloaded and Number of sources all show by default.
+-    final preview = find.byType(MangaBadgePreview);
+-    expect(preview, findsOneWidget);
+-    final cover = tester.getSize(
+-      find.ancestor(of: preview, matching: find.byType(Container)).first,
++    expect(tester.takeException(), isNull);
++    expect(find.byType(BadgeEditor), findsOneWidget);
++    final counter = find.byKey(const ValueKey('move-unread'));
++    expect(counter, findsOneWidget);
++    await tester.tap(counter);
++    await tester.pumpAndSettle();
++    await tester.tap(find.byKey(const ValueKey('corner-3')));
++    await tester.pumpAndSettle();
++    expect(
++      tester.widget<BadgeEditor>(find.byType(BadgeEditor)).positions['unread'],
++      3,
++    );
++    for (final item in <String, Finder>{
++      'progress': find.text('53/56'),
++      'translation': find.byKey(const ValueKey('translation-dot')),
++      'shelf': find.textContaining('Читаю'),
++      'unread': counter,
++      'downloaded': find.byKey(const ValueKey('move-downloaded')),
++      'sources': find.byKey(const ValueKey('move-sources')),
++    }.entries) {
++      if (item.key == 'progress' || item.key == 'unread') {
++        final tab = find.text(item.key == 'progress' ? 'Подписи' : 'Обложка');
++        await tester.ensureVisible(tab);
++        await tester.tap(tab);
++        await tester.pumpAndSettle();
++      }
++      final toggle = find.byKey(ValueKey('toggle-${item.key}'));
++      await tester.ensureVisible(toggle);
++      await tester.pumpAndSettle();
++      final wasOn = item.value.evaluate().isNotEmpty;
++      await tester.tap(toggle);
++      await tester.pumpAndSettle();
++      expect(
++        item.value,
++        wasOn ? findsNothing : findsOneWidget,
++        reason: item.key,
++      );
++      await tester.tap(toggle);
++      await tester.pumpAndSettle();
++      expect(
++        item.value,
++        wasOn ? findsOneWidget : findsNothing,
++        reason: item.key,
++      );
++      expect(tester.takeException(), isNull);
++    }
++    Future<void> tapVisible(Finder target) async {
++      await tester.ensureVisible(target);
++      await tester.pumpAndSettle();
++      await tester.tap(target);
++      await tester.pumpAndSettle();
++    }
++
++    await tapVisible(find.byKey(const ValueKey('color-unread')));
++    await tester.enterText(find.byKey(const ValueKey('hex-color')), '#0066FF');
++    await tester.pumpAndSettle();
++    await tapVisible(find.text('Готово'));
++    expect(
++      tester.widget<BadgeEditor>(find.byType(BadgeEditor)).palette['unread'],
++      0xff0066ff,
++    );
++    await tapVisible(find.text('Стиль'));
++    await tapVisible(find.text('Раздельно'));
++    await tapVisible(find.text('Крупный'));
++    expect(
++      tester.widget<BadgeEditor>(find.byType(BadgeEditor)).palette['shape'],
++      1,
++    );
++    expect(
++      tester.widget<BadgeEditor>(find.byType(BadgeEditor)).palette['size'],
++      2,
++    );
++    await tapVisible(find.byKey(const ValueKey('style-hideZero')));
++    expect(find.byKey(const ValueKey('move-downloaded')), findsNothing);
++    expect(tester.takeException(), isNull);
++    Navigator.of(tester.element(find.byType(BadgeEditor))).pop();
++    await tester.pumpAndSettle();
++    await tester.tap(find.text('Badges'));
++    await tester.pumpAndSettle();
++    expect(
++      tester.widget<BadgeEditor>(find.byType(BadgeEditor)).positions['unread'],
++      3,
+     );
+-    expect(cover, const Size(150, 225));
+-    // Not blown up: as drawn on screen, a strip is the library's 20pt.
+-    final drawn = tester.getRect(preview);
+-    expect(drawn.height, 20);
+-    // Three badges take about half the cover, not its whole top.
+-    expect(drawn.width, lessThan(cover.width * .7));
++    expect(tester.takeException(), isNull);
+   });
+ }
