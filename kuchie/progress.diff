@@ -1,0 +1,651 @@
+diff --git a/lib/src/features/local_collection/data/local_manga_book_repository.dart b/lib/src/features/local_collection/data/local_manga_book_repository.dart
+index 0663cbe..91dddcc 100644
+--- a/lib/src/features/local_collection/data/local_manga_book_repository.dart
++++ b/lib/src/features/local_collection/data/local_manga_book_repository.dart
+@@ -117,10 +117,13 @@ class LocalMangaBookRepository extends MangaBookRepository {
+     ({LocalExtension extension, LocalSourceManga manga}) source,
+   ) async {
+     try {
++      final sync = _ref.read(reSyncProvider);
++      final owner = sync.session;
+       final details = _details[series.id] = await services.sources.mangaDetails(
+         source.extension.id,
+         source.manga,
+       );
++      sync.observeTitle(series, details.description, owner);
+       unawaited(services.sources.saveDetails(series.id, details));
+       // The Library and History show the kept copy; keep one if there's
+       // none yet.
+@@ -430,11 +433,14 @@ class LocalMangaBookRepository extends MangaBookRepository {
+         await _fullDetails(services, series, source);
+       }
+       try {
++        final progressSync = _ref.read(reSyncProvider);
++        final owner = progressSync.session;
+         final answer = await services.sources.chapters(
+           source.extension.id,
+           source.manga,
+           onFreshness: (fromCache) => failed = fromCache,
+         );
++        progressSync.observeList(series, answer, owner);
+         final known = _chapters[series.id];
+         if (answer.isEmpty && (known?.isNotEmpty ?? false)) {
+           // Taken down there, or a page the extension no longer understands:
+@@ -555,7 +561,9 @@ class LocalMangaBookRepository extends MangaBookRepository {
+       failed ? _failedChecks.add(mangaId) : _failedChecks.remove(mangaId);
+     }
+     if(rows.isNotEmpty && _ref.mounted){
+-      _ref.read(reSyncProvider).remember(series.id,rows.where((c)=>c.user.isRead==true).length,rows.length);
++      final progressSync = _ref.read(reSyncProvider);
++      if (listed != null && reDir(series) != null) progressSync.position(series.id, listed, marks);
++      progressSync.remember(series.id,rows.where((c)=>c.user.isRead==true).length,rows.length);
+     }
+     return rows;
+   }
+@@ -872,6 +880,7 @@ class LocalMangaBookRepository extends MangaBookRepository {
+         if(known!=null){
+           final marks=await services.catalog.chapterMarks(id);
+           final eligible = known.isNotEmpty && _sources[id]?.extension.id.endsWith(reSource) == true;
++          if (eligible) sync.position(id, known, marks);
+           sync.remember(id,known.where((c)=>ReMangaCompletion.siteRead(c.title,eligible,marks[c.id]?.read)).length,known.length);
+         }
+         if(_ref.mounted && patch.isRead==true){
+diff --git a/lib/src/features/local_collection/data/remanga_shelves.dart b/lib/src/features/local_collection/data/remanga_shelves.dart
+index 5def8a2..a3392ef 100644
+--- a/lib/src/features/local_collection/data/remanga_shelves.dart
++++ b/lib/src/features/local_collection/data/remanga_shelves.dart
+@@ -201,7 +201,7 @@ class ReShelfStore {
+       if (count == 0) continue;
+       if (!full && old != null && count == previous.length) {
+         for (final row in previous) {
+-          entries[row['id']] = row;
++          entries[row['id'] as int] = row;
+         }
+         continue;
+       }
+@@ -214,8 +214,8 @@ class ReShelfStore {
+         final before = seen.length;
+         for (final row in rows) {
+           final item = card(row, key, p);
+-          seen.add(item['id']);
+-          entries[item['id']] = item;
++          seen.add(item['id'] as int);
++          entries[item['id'] as int] = item;
+         }
+         progress?.call(entries.length);
+         if (data['next'] == null || data['next'] == false || data['next'] == 0)
+@@ -246,11 +246,19 @@ class ReShelfStore {
+   // from opening the title or increment the counter for an ExManga fallback.
+   Future<Json> recheck(Json data, Json item) async {
+     if (item['shelf'] == null) return data;
+-    final response = await page(data['user'], item['shelf'], item['page'] ?? 1);
++    final response = await page(
++      data['user'] as int,
++      item['shelf'] as int,
++      (item['page'] as int?) ?? 1,
++    );
+     final fresh = <int, Json>{};
+     for (final row in (response['results'] as List).cast<Json>()) {
+-      final updated = card(row, item['shelf'], item['page'] ?? 1);
+-      fresh[updated['id']] = updated;
++      final updated = card(
++        row,
++        item['shelf'] as int,
++        (item['page'] as int?) ?? 1,
++      );
++      fresh[updated['id'] as int] = updated;
+     }
+     for (final old in (data['items'] as List).cast<Json>()) {
+       final newItem = fresh[old['id']];
+@@ -260,7 +268,7 @@ class ReShelfStore {
+     return {
+       ...data,
+       'items': [
+-        for (final x in data['items'])
++        for (final x in (data['items'] as List).cast<Json>())
+           if (x['shelf'] == item['shelf']) fresh[x['id']] ?? x else x,
+       ],
+     };
+@@ -270,7 +278,7 @@ class ReShelfStore {
+     var id = number(item['id']);
+     if (id == null) {
+       final title = await get('titles/${item['dir']}');
+-      if (reKey(label(title['dir'])) != reKey(item['dir']))
++      if (reKey(label(title['dir'])) != reKey(item['dir'] as String))
+         throw const FormatException('wrong title');
+       id = number(title['id']);
+       item = {...item, ...card(title, target ?? 0, 1)};
+@@ -289,7 +297,7 @@ class ReShelfStore {
+       ...data,
+       'items': [
+         if (target != null) {...item, 'id': id, 'shelf': target, 'page': null},
+-        for (final x in data['items'])
++        for (final x in (data['items'] as List).cast<Json>())
+           if (x['id'] != id && x['dir'] != item['dir']) x,
+       ],
+     };
+@@ -312,17 +320,91 @@ String translationName(Object? raw) {
+ String reKey(String dir) =>
+     dir.replaceFirst(RegExp(r'^<\d{2}\.\d{2}\.\d{4}>'), '');
+ 
+-/// Never use a partial download count as the denominator of online progress.
+-({int? read, int? total, int? left}) reProgress(Json? site, (int, int)? local) {
++// The extension's generated header precedes the synopsis. "открыто" is
++// the number of accessible chapters, never the number read.
++(int, int)? titleProgress(String description) {
++  final lines = description.split('\n').take(12);
++  int? total;
++  for (final line in lines) {
++    final header = RegExp(r'\*\*ReManga\*\*\s+открыто\s+\d+\s+из\s+(\d+)\s*$')
++        .firstMatch(line);
++    if (header != null) {
++      total = int.tryParse(header[1]!);
++      continue;
++    }
++    if (total == null ||
++        line.trim().isEmpty ||
++        line.startsWith('Все главы скрыты'))
++      continue;
++    final value = RegExp(r'(?:^|·\s*)Прочитано на сайте\s*·\s*(\d+)\s*$')
++        .firstMatch(line);
++    final read = int.tryParse(value?[1] ?? '');
++    if (read != null && read <= total && total > 0) return (read, total);
++    break;
++  }
++  return null;
++}
++
++({int? read, int? total, int? left}) reProgress(
++  Json? site,
++  (int, int)? local, {
++  (int, int)? verified,
++  int? viewed,
++}) {
+   final remoteTotal = number(site?['total']);
+   final remoteRead = number(site?['read']);
+-  final total = remoteTotal != null && remoteTotal >= 0
+-      ? remoteTotal
+-      : local?.$2;
+-  final read = remoteRead != null && remoteRead >= 0 ? remoteRead : local?.$1;
++  var total = remoteTotal != null && remoteTotal >= 0 ? remoteTotal : null;
++  var read = remoteRead != null && remoteRead >= 0 ? remoteRead : null;
++  if (verified != null) {
++    final (done, all) = verified;
++    if (all > 0 && done >= 0 && done <= all) {
++      if (total == null || all > total) total = all;
++      if (read == null || read < done || read > total) read = done;
++    }
++  }
++  total ??= local?.$2;
++  // Hidden chapters can make the list shorter. Count explicit ReManga
++  // markers as a lower bound, never add local ticks to the site count.
++  if (viewed != null &&
++      viewed > 0 &&
++      total != null &&
++      viewed <= total &&
++      (read == null || read < viewed))
++    read = viewed;
++  read ??= local?.$1;
+   return (
+     read: read,
+     total: total,
+     left: read == null || total == null || read > total ? null : total - read,
+   );
+ }
++
++// Input follows Kuchie's reading order, oldest first. Never infer a read
++// from opening a chapter or use a floating-point chapter number as a count.
++typedef ReStep = ({String id, String title, double? number, bool done});
++
++(int, int) readingPosition(Iterable<ReStep> chapters) {
++  final positions = <Object, int>{};
++  var last = 0;
++  final tome = RegExp(r'^Том\s+(\d+)\s*·');
++  for (final c in chapters) {
++    final n = c.number;
++    final Object key = n == null || !n.isFinite || n < 0
++        ? c.id
++        : (tome.firstMatch(c.title)?[1], n);
++    final index = positions.putIfAbsent(key, () => positions.length + 1);
++    if (c.done && index > last) last = index;
++  }
++  return (last, positions.length);
++}
++
++({int? read, int? total, int? left}) throughLast(
++  ({int? read, int? total, int? left}) exact,
++  (int, int)? position,
++) {
++  if (position == null || position.$1 <= 0) return exact;
++  final total = exact.total ?? position.$2;
++  final done = position.$1;
++  if (done > total || done < (exact.read ?? 0)) return exact;
++  return (read: done, total: total, left: total - done);
++}
+diff --git a/lib/src/features/local_collection/data/remanga_sync.dart b/lib/src/features/local_collection/data/remanga_sync.dart
+index 9a4ccd3..97a91c5 100644
+--- a/lib/src/features/local_collection/data/remanga_sync.dart
++++ b/lib/src/features/local_collection/data/remanga_sync.dart
+@@ -143,10 +143,124 @@ class ReSync extends ChangeNotifier with WidgetsBindingObserver {
+     unawaited(persist(() => prefs.setString('re.colors', jsonEncode(next))));
+   }
+ 
+-  ({int? read, int? total, int? left}) progress(LocalSeries book) => reProgress(
+-    snapshot?.of(book) ?? publicInfo[reDir(book)],
+-    counts[book.id],
+-  );
++  // The bookmark aggregate can lag the actual viewed flags. Keep the
++  // extension's summary scoped to this session and title, never to a name.
++  bool lastChapter = false;
++  final _positions = <String, (int, int)>{};
++
++  void position(
++    String id,
++    List<LocalSourceChapter> newestFirst,
++    Map<String, LocalChapterMarks> marks,
++  ) {
++    if (dead || newestFirst.isEmpty) return;
++    final value = readingPosition(
++      newestFirst.reversed.map(
++        (c) => (
++          id: c.id,
++          title: c.title,
++          number: c.number,
++          done: ReMangaCompletion.siteRead(c.title, true, marks[c.id]?.read),
++        ),
++      ),
++    );
++    if (_positions[id] == value) return;
++    _positions[id] = value;
++    if (lastChapter) scheduleMicrotask(emit);
++  }
++
++  final _verified = <String, (int, int)>{};
++  final _labels = <String, int>{};
++  final _loadedCounts = <String>{};
++  void _clearProgress() {
++    _positions.clear();
++    _verified.clear();
++    _labels.clear();
++    _loadedCounts.clear();
++    counts.clear();
++    checked.clear();
++  }
++
++  String _progressKey(String owner, String dir) =>
++      're.progress.v2.${sha256.convert(utf8.encode('$owner/$dir'))}';
++
++  Future<void> _restore(String owner, String dir) async {
++    try {
++      final saved = await prefs.getString(_progressKey(owner, dir));
++      if (saved == null ||
++          dead ||
++          session != owner ||
++          _verified.containsKey(dir))
++        return;
++      final data = jsonDecode(saved) as List;
++      final age = DateTime.now().millisecondsSinceEpoch - (data[2] as int);
++      if (age < 0 || age > const Duration(days: 7).inMilliseconds) return;
++      _verified[dir] = (data[0] as int, data[1] as int);
++      emit();
++    } catch (_) {
++      // Bad/expired cache: the bookmark still works.
++    }
++  }
++
++  void observeTitle(LocalSeries book, String description, String? owner) {
++    final path = reDir(book);
++    if (dead || path == null || owner != session) return;
++    final value = titleProgress(description);
++    if (value == null) return;
++    final dir = reKey(path);
++    if (_verified[dir] == value) return;
++    _verified[dir] = value;
++    scheduleMicrotask(emit);
++    if (owner != null) {
++      final encoded = jsonEncode([
++        value.$1,
++        value.$2,
++        DateTime.now().millisecondsSinceEpoch,
++      ]);
++      unawaited(
++        persist(() => prefs.setString(_progressKey(owner, dir), encoded)),
++      );
++    }
++  }
++
++  void observeList(
++    LocalSeries book,
++    List<LocalSourceChapter> items,
++    String? owner,
++  ) {
++    final path = reDir(book);
++    if (dead || path == null || owner != session || items.isEmpty) return;
++    final dir = reKey(path);
++    final n = items
++        .where((c) => ReMangaCompletion.siteRead(c.title, true, null))
++        .length;
++    if (_labels[dir] == n) return;
++    _labels[dir] = n;
++    scheduleMicrotask(emit);
++  }
++
++  ({int? read, int? total, int? left}) progress(LocalSeries book) {
++    final path = reDir(book);
++    final dir = path == null ? null : reKey(path);
++    final owner = session;
++    if (dir != null &&
++        owner != null &&
++        !_verified.containsKey(dir) &&
++        _loadedCounts.add(dir)) {
++      scheduleMicrotask(() => _restore(owner, dir));
++    }
++    if (lastChapter && dir != null && !_positions.containsKey(book.id))
++      prefill(book);
++    final exact = reProgress(
++      snapshot?.of(book) ?? publicInfo[path],
++      counts[book.id],
++      verified: _verified[dir],
++      viewed: _labels[dir],
++    );
++    return lastChapter && dir != null
++        ? throughLast(exact, _positions[book.id])
++        : exact;
++  }
+ 
+   Set<String> bottomBadges = const {};
+   Future<void> persist(Future<void> Function() save) async {
+@@ -206,6 +320,7 @@ class ReSync extends ChangeNotifier with WidgetsBindingObserver {
+         }
+       }
+       enabled = p['re.library'] == true;
++      lastChapter = p['re.lastChapter'] == true;
+       showProgress = p['re.progress'] != false;
+       showTranslation = p['re.translation'] != false;
+       showShelf = p['re.shelf'] != false;
+@@ -239,6 +354,7 @@ class ReSync extends ChangeNotifier with WidgetsBindingObserver {
+   }
+ 
+   void setOption(String key, bool on) {
++    if (key == 'lastChapter') lastChapter = on;
+     if (key == 'progress') showProgress = on;
+     if (key == 'translation') showTranslation = on;
+     if (key == 'shelf') showShelf = on;
+@@ -247,6 +363,7 @@ class ReSync extends ChangeNotifier with WidgetsBindingObserver {
+       if (!on) {
+         cancel();
+         snapshot = null;
++        _clearProgress();
+         session = null;
+         pending.clear();
+         error = null;
+@@ -339,7 +456,13 @@ class ReSync extends ChangeNotifier with WidgetsBindingObserver {
+ 
+   final checked = <String>{};
+   void prefill(LocalSeries book) {
+-    if (counts.containsKey(book.id) || !checked.add(book.id)) return;
++    if (counts.containsKey(book.id) &&
++        !(lastChapter &&
++            reDir(book) != null &&
++            !_positions.containsKey(book.id)))
++      return;
++    if (!checked.add(book.id)) return;
++    final owner = session;
+     scheduleMicrotask(() async {
+       if (dead) return;
+       try {
+@@ -361,15 +484,22 @@ class ReSync extends ChangeNotifier with WidgetsBindingObserver {
+           );
+           if (saved != null) {
+             final eligible = reDir(book) != null;
++            if (owner != session || dead) return;
++            if (eligible && !_positions.containsKey(book.id))
++              position(book.id, saved, marks);
+             for (final c in saved) {
+               ids.add(c.id);
+-              if (ReMangaCompletion.siteRead(c.title, eligible, marks[c.id]?.read)) {
++              if (ReMangaCompletion.siteRead(
++                c.title,
++                eligible,
++                marks[c.id]?.read,
++              )) {
+                 read.add(c.id);
+               }
+             }
+           }
+         }
+-        if (!dead && !counts.containsKey(book.id))
++        if (!dead && owner == session && !counts.containsKey(book.id))
+           remember(book.id, ids.intersection(read).length, ids.length);
+       } catch (_) {
+         checked.remove(book.id);
+@@ -414,6 +544,7 @@ class ReSync extends ChangeNotifier with WidgetsBindingObserver {
+           ? null
+           : sha256.convert(utf8.encode(auth)).toString();
+       if (key != session) {
++        _clearProgress();
+         session = key;
+         snapshot = null;
+         emit();
+diff --git a/lib/src/features/local_collection/presentation/remanga_library.dart b/lib/src/features/local_collection/presentation/remanga_library.dart
+index 77e8fd8..4eb0bfe 100644
+--- a/lib/src/features/local_collection/presentation/remanga_library.dart
++++ b/lib/src/features/local_collection/presentation/remanga_library.dart
+@@ -17,6 +17,25 @@ Color translationColor(String name) => switch (name) {
+   _ => const Color(0xff9098aa),
+ };
+ 
++class ReProgressMode extends ConsumerWidget {
++  const ReProgressMode({super.key});
++  @override
++  Widget build(BuildContext context, WidgetRef ref) {
++    final sync = ref.watch(reSyncProvider);
++    return SwitchListTile.adaptive(
++      key: const ValueKey('toggle-lastChapter'),
++      title: const Text('По последней прочитанной'),
++      subtitle: Text(
++        sync.lastChapter
++            ? 'Включая пропуски до последней прочитанной главы. Отметки на сайте не меняются.'
++            : 'Считаются только отмеченные главы. Включите, чтобы учитывать и пропуски.',
++      ),
++      value: sync.lastChapter,
++      onChanged: sync.ready ? (v) => sync.setOption('lastChapter', v) : null,
++    );
++  }
++}
++
+ class ReOptions extends ConsumerWidget {
+   const ReOptions({super.key});
+   @override
+@@ -32,6 +51,7 @@ class ReOptions extends ConsumerWidget {
+     return Column(
+       children: [
+         option('progress', 'Прочитано / всего', sync.showProgress),
++        const ReProgressMode(),
+         option('translation', 'Цвет статуса перевода', sync.showTranslation),
+         option('shelf', 'Раздел закладок ReManga', sync.showShelf),
+       ],
+@@ -242,10 +262,10 @@ class ReCaption extends ConsumerWidget {
+     final index = preview ? null : ref.watch(localLibraryIndexProvider).value;
+     final book = index?.series[id];
+     final row = preview
+-        ? const <String, dynamic>{
++        ? <String, dynamic>{
+             'kind': 'Манхва',
+             'year': 2021,
+-            'read': 53,
++            'read': sync.lastChapter ? 55 : 53,
+             'total': 56,
+             'translation': 'Продолжается',
+           }
+diff --git a/lib/src/features/settings/presentation/library/widgets/library_display/library_display_settings.dart b/lib/src/features/settings/presentation/library/widgets/library_display/library_display_settings.dart
+index 97e2c07..e76ff98 100644
+--- a/lib/src/features/settings/presentation/library/widgets/library_display/library_display_settings.dart
++++ b/lib/src/features/settings/presentation/library/widgets/library_display/library_display_settings.dart
+@@ -515,7 +515,7 @@ class _BadgesPage extends HookConsumerWidget {
+       if (sources && (tab.value != 2 || sync.colors['hideSingle'] != 1))
+         'sources': tab.value == 2 ? '1' : '2',
+       if (unreadMode.isVisible)
+-        'unread': unreadMode == UnreadBadgeMode.dot ? '●' : '3',
++        'unread': unreadMode == UnreadBadgeMode.dot ? '●' : (sync.lastChapter ? '1' : '3'),
+       if (downloaded && (tab.value != 2 || sync.colors['hideZero'] != 1))
+         'downloaded': tab.value == 2 ? '0' : '5',
+       if (onDevice) 'onDevice': '✓',
+@@ -728,6 +728,7 @@ class _BadgesPage extends HookConsumerWidget {
+                 (v) => sync.setOption('shelf', v),
+                 scheme.onSurface,
+               ),
++              const ReProgressMode(),
+               flag('reverse', 'Прогресс слева'),
+               flag('dotFirst', 'Круг у края карточки'),
+               flag('shelfRight', 'Раздел справа'),
+diff --git a/test/remanga_ui_test.dart b/test/remanga_ui_test.dart
+index f0d5558..7ea5c0a 100644
+--- a/test/remanga_ui_test.dart
++++ b/test/remanga_ui_test.dart
+@@ -8,7 +8,42 @@ import 'package:kuchie/src/features/local_collection/data/remanga_sync.dart';
+ import 'package:kuchie/src/features/local_collection/presentation/remanga_library.dart';
+ import 'package:kuchie/src/widgets/manga_cover/widgets/badge_editor.dart';
+ 
++import 'package:kuchie/src/features/local_collection/data/local_catalog.dart'
++    show LocalSeries, LocalSeriesSource;
++
+ void main() {
++  testWidgets(
++    'ReManga summary corrects a stale bookmark without counting local duplicates',
++    (tester) async {
++      final book = LocalSeries(
++        id: 'tutorial',
++        title: 'Невероятное обучение',
++        chapters: const [],
++        source: const LocalSeriesSource(
++          sourceId: 'extension$reSource',
++          mangaId: '42',
++          locator: '/manga/tutorial',
++        ),
++      );
++      final sync = ReSync(() async => throw StateError('unexpected network'))
++        ..snapshot = ReSnapshot({
++          'items': [
++            {'dir': 'tutorial', 'read': 3, 'total': 296},
++          ],
++          'shelves': [],
++        });
++      addTearDown(sync.dispose);
++      sync.remember(book.id, 3, 291);
++      const header =
++          '**ReManga**   открыто 291 из 296\n\nВ закладках ReManga  ·  Прочитано на сайте · 276\n\n';
++      sync.observeTitle(book, header, 'old-session');
++      expect(sync.progress(book).read, 3);
++      sync.observeTitle(book, header, null);
++      sync.remember(book.id, 279, 291);
++      await tester.pump();
++      expect(sync.progress(book), (read: 276, total: 296, left: 20));
++    },
++  );
+   testWidgets('Narrow editor, long numbers and all badges disabled', (
+     tester,
+   ) async {
+diff --git a/test/src/features/settings/library_badges_page_test.dart b/test/src/features/settings/library_badges_page_test.dart
+index cbe23f1..2b44ca3 100644
+--- a/test/src/features/settings/library_badges_page_test.dart
++++ b/test/src/features/settings/library_badges_page_test.dart
+@@ -100,6 +100,17 @@ void main() {
+       await tester.pumpAndSettle();
+     }
+ 
++    await tapVisible(find.text('Подписи'));
++    final mode = find.byKey(const ValueKey('toggle-lastChapter'));
++    await tapVisible(mode);
++    expect(find.text('55/56'), findsOneWidget);
++    expect(
++      tester.widget<BadgeEditor>(find.byType(BadgeEditor)).samples['unread'],
++      '1',
++    );
++    await tapVisible(mode);
++    expect(find.text('53/56'), findsOneWidget);
++    await tapVisible(find.text('Обложка'));
+     await tapVisible(find.byKey(const ValueKey('color-unread')));
+     await tester.enterText(find.byKey(const ValueKey('hex-color')), '#0066FF');
+     await tester.pumpAndSettle();
+diff --git a/tool/check_shelves.dart b/tool/check_shelves.dart
+index 2fc3bc9..7955812 100644
+--- a/tool/check_shelves.dart
++++ b/tool/check_shelves.dart
+@@ -55,6 +55,67 @@ Future<void> main() async {
+     reProgress({'read': 20, 'total': 9}, null).left == null,
+     'invalid progress',
+   );
++  const summary =
++      '**ReManga**   открыто 291 из 296\n\nВ закладках ReManga  ·  Прочитано на сайте · 276\n\n';
++  final verified = titleProgress(summary);
++  expect(verified == (276, 296), 'full ReManga title summary');
++  const stale = {'read': 3, 'total': 296};
++  expect(
++    reProgress(stale, (3, 291), verified: verified) ==
++        (read: 276, total: 296, left: 20),
++    'Невероятное обучение',
++  );
++  expect(
++    reProgress(stale, (3, 291)).read == 3,
++    'local read count is not server proof',
++  );
++  expect(
++    reProgress(
++          {'read': 280, 'total': 297},
++          (3, 291),
++          verified: verified,
++        ).left ==
++        17,
++    'newer bookmark',
++  );
++  expect(reProgress(stale, (3, 291), viewed: 276).left == 20, 'chapter flags');
++  expect(
++    titleProgress('открыто 291 из 296') == null,
++    'access is not completion',
++  );
++  expect(
++    titleProgress(summary.replaceFirst('276', '300')) == null,
++    'invalid summary',
++  );
++  expect(titleProgress(summary.replaceFirst('276', '0')) == (0, 296), 'zero');
++  final steps = [
++    for (var i = 1; i <= 291; i++)
++      (
++        id: '$i',
++        title: 'Том 1 · Глава $i',
++        number: i.toDouble(),
++        done: i <= 275 || i == 289,
++      ),
++  ];
++  final pos = readingPosition(steps);
++  final exact = reProgress(stale, (3, 291), verified: verified);
++  expect(
++    throughLast(exact, pos) == (read: 289, total: 296, left: 7),
++    'last read, not opened',
++  );
++  expect(throughLast(exact, null) == exact, 'no chapter list');
++  expect(throughLast(exact, (2, 3)) == exact, 'partial list');
++  expect(
++    readingPosition([
++          (id: 'a', title: 'Том 1 · Глава 1', number: 1.0, done: false),
++          (id: 'b', title: 'Том 1 · Глава 1', number: 1.0, done: true),
++          (id: 'c', title: 'Том 1 · Глава 1.5', number: 1.5, done: true),
++          (id: 'd', title: 'Том 2 · Глава 1', number: 1.0, done: true),
++          (id: 'e', title: 'Бонус', number: null, done: false),
++        ]) ==
++        (3, 4),
++    'translations, volumes and fractional chapters',
++  );
+   final temp = await Directory.systemTemp.createTemp();
+   try {
+     int pages = 0, writes = 0, count = 2;
+@@ -112,7 +173,7 @@ Future<void> main() async {
+     final first = await store.sync(null, full: false);
+     await store.save(first);
+     final cache = (await store.load())!;
+-    final item = cache['items'][0];
++    final item = cache['items'][0] as Json;
+     expect(
+       item['read'] == 50 &&
+           item['total'] == 56 &&
