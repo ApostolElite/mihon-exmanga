@@ -1,16 +1,77 @@
 diff --git a/lib/src/features/local_collection/data/local_manga_book_repository.dart b/lib/src/features/local_collection/data/local_manga_book_repository.dart
-index 9b21ec4..a40a2c4 100644
+index 9b21ec4..dac477f 100644
 --- a/lib/src/features/local_collection/data/local_manga_book_repository.dart
 +++ b/lib/src/features/local_collection/data/local_manga_book_repository.dart
-@@ -30,6 +30,7 @@ import 'local_cover_keeper.dart';
+@@ -30,6 +30,9 @@ import 'local_cover_keeper.dart';
  import 'local_history_bridge.dart';
  import 'local_library_bridge.dart';
  import 'local_sources.dart';
 +import 'remanga_completion.dart';
++import '../../manga_book/presentation/manga_details/controller/manga_details_controller.dart'
++    show mangaChapterListProvider, mangaWithIdProvider;
  import 'local_updates_bridge.dart';
  
  /// The series pages' repository in Local mode: the same calls the Server
-@@ -681,6 +682,7 @@ class LocalMangaBookRepository extends MangaBookRepository {
+@@ -655,6 +658,58 @@ class LocalMangaBookRepository extends MangaBookRepository {
+     );
+   }
+ 
++  // Coalesce completed chapters until the reader closes. Only refresh the
++  // affected title. A local tick or successful bridge call is not a receipt.
++  final _pendingChecks = <String, Map<String, int>>{};
++  final _checking = <String>{};
++
++  void _verifyLater(LocalSeries series, String chapter, int sequence) {
++    (_pendingChecks[series.id] ??= {})[chapter] = sequence;
++    if (_checking.add(series.id)) unawaited(_verifyReads(series));
++  }
++
++  Future<void> _verifyReads(LocalSeries series) async {
++    final id = series.id;
++    try {
++      while (_pendingChecks.containsKey(id)) {
++        do {
++          await Future<void>.delayed(const Duration(seconds: 2));
++          if (!_ref.mounted) return;
++        } while (LocalReaderSession._open > 0);
++        final batch = _pendingChecks.remove(id);
++        if (batch == null || batch.isEmpty) continue;
++        final mangaId = localLibraryId(id);
++        var viewed = <String>{};
++        try {
++          final services = await _services;
++          final source = await _source(services, series);
++          if (source != null && _ref.mounted) {
++            final items = await services.sources.chapters(
++              source.extension.id, source.manga,
++            ).timeout(const Duration(seconds: 60));
++            if (!_ref.mounted) return;
++            if (items.isNotEmpty) {
++              viewed = {for (final item in items)
++                if (ReMangaCompletion.siteRead(item.title, true, null)) item.id};
++              _chapters[id] = items;
++              _savedListings.remove(mangaId);
++              _ref.invalidate(mangaChapterListProvider(mangaId: mangaId));
++              await _fullDetails(services, series, source, fresh: true)
++                  .timeout(const Duration(seconds: 60));
++              if (_ref.mounted) _ref.invalidate(mangaWithIdProvider(mangaId: mangaId));
++            }
++          }
++        } catch (_) {
++          // A failed check must never re-submit the write.
++        }
++        ReMangaCompletion.checked(batch, viewed);
++      }
++    } finally {
++      _checking.remove(id);
++      if (!_ref.mounted) _pendingChecks.remove(id);
++    }
++  }
++
+   Future<void> _forget(int chapterId) async {
+     final preview = _previews.remove(chapterId);
+     if (preview == null) return;
+@@ -681,11 +736,18 @@ class LocalMangaBookRepository extends MangaBookRepository {
              ?.series ??
          await _readSeries(ref.seriesId);
      if (series == null) return null;
@@ -18,7 +79,18 @@ index 9b21ec4..a40a2c4 100644
      List<String> pages;
      final kept = series.chapters.where((c) => c.id == ref.chapterId);
      if (kept.isNotEmpty) {
-@@ -704,11 +706,13 @@ class LocalMangaBookRepository extends MangaBookRepository {
+       pages = [for (final page in kept.first.pages) page.uri.toString()];
+     } else {
++      // A cached preview from before opt-in cannot prove a new online read.
++      // Fetch fresh pages when reopening it, never issue a write for old data.
++      final previous = _previews[chapterId];
++      if (previous != null && ReMangaCompletion.needsFreshPages(previous.pages)) {
++        await _forget(chapterId);
++      }
+       final known = _previews[chapterId];
+       final LocalPreviewPages preview;
+       if (known != null) {
+@@ -704,11 +766,13 @@ class LocalMangaBookRepository extends MangaBookRepository {
            client: _http,
            isCancelled: () => !_previews.containsKey(chapterId),
          );
@@ -32,7 +104,7 @@ index 9b21ec4..a40a2c4 100644
        pages = [for (final page in preview.chapter.pages) page.uri.toString()];
        for (final page in pages) {
          localPagePreparers[page] = preview.prepare;
-@@ -723,7 +727,7 @@ class LocalMangaBookRepository extends MangaBookRepository {
+@@ -723,7 +787,7 @@ class LocalMangaBookRepository extends MangaBookRepository {
          i,
        );
      }
@@ -41,17 +113,20 @@ index 9b21ec4..a40a2c4 100644
        '__typename': 'FetchChapterPagesPayload',
        'chapter': {
          '__typename': 'ChapterType',
-@@ -733,6 +737,8 @@ class LocalMangaBookRepository extends MangaBookRepository {
+@@ -733,6 +797,11 @@ class LocalMangaBookRepository extends MangaBookRepository {
        'syncConflict': null,
        'pages': pages,
      });
-+    if (origin != null) ReMangaCompletion.copy(origin, result);
++    if (origin != null) {
++      ReMangaCompletion.copy(origin, result);
++      ReMangaCompletion.onSent(result, (seq) => _verifyLater(series, ref.chapterId, seq));
++    }
 +    return result;
    }
  
    @override
 diff --git a/lib/src/features/local_collection/data/local_mihon_runtime.dart b/lib/src/features/local_collection/data/local_mihon_runtime.dart
-index 6869103..c78e358 100644
+index 6869103..b39a686 100644
 --- a/lib/src/features/local_collection/data/local_mihon_runtime.dart
 +++ b/lib/src/features/local_collection/data/local_mihon_runtime.dart
 @@ -8,6 +8,8 @@ import 'package:flutter/services.dart';
@@ -79,7 +154,7 @@ index 6869103..c78e358 100644
 +      marker,
 +    ) async {
 +      final site = source.homepage;
-+      if (site == null || site.origin != 'https://remanga.org') return;
++      if (site == null || site.origin != 'https://remanga.org') throw StateError('Unexpected ReManga origin');
 +
 +      // Do not restore the preferences from when the reader opened.
 +      await _invoke(
@@ -117,7 +192,7 @@ index 6869103..c78e358 100644
          ...await _webViewHeaders?.call() ?? const {},
          if (_readingMethods.contains(method)) 'Kuchie-Lane': 'reading',
 diff --git a/lib/src/features/local_collection/data/local_sources.dart b/lib/src/features/local_collection/data/local_sources.dart
-index a1e21dd..7b2b6d7 100644
+index a1e21dd..01f8cf2 100644
 --- a/lib/src/features/local_collection/data/local_sources.dart
 +++ b/lib/src/features/local_collection/data/local_sources.dart
 @@ -14,6 +14,7 @@ import '../../browse_center/domain/filter/filter_model.dart';
@@ -145,18 +220,61 @@ index a1e21dd..7b2b6d7 100644
    }
  
    Future<List<Uri>> _feedChapterPages(
+@@ -1453,6 +1456,10 @@ class LocalSources {
+     }
+   }
+ 
++  Future<bool> autoMarkReManga(String id) async =>
++      (await _enabled(id))._runtimeSource?.preferences
++          .any((p) => p.key == 're_auto_read' && p.checked) ?? false;
++
+   Future<LocalExtension> _enabled(String id) async {
+     final state = await _readState();
+     final raw = state.extensions[_packageId(id)];
 diff --git a/lib/src/features/local_collection/data/remanga_completion.dart b/lib/src/features/local_collection/data/remanga_completion.dart
 new file mode 100644
-index 0000000..2aed7e4
+index 0000000..7c06b5d
 --- /dev/null
 +++ b/lib/src/features/local_collection/data/remanga_completion.dart
-@@ -0,0 +1,38 @@
+@@ -0,0 +1,91 @@
 +// Mozilla Public License 2.0, https://mozilla.org/MPL/2.0/
 +// Carry a one-shot callback by object identity, never by chapter number.
 +// An offline copy, server response or fresh fallback cannot inherit it.
++import 'dart:async';
++
 +class ReMangaCompletion {
++  static final _events = StreamController<String>.broadcast();
++  static Stream<String> get events => _events.stream;
++  static String lastStatus = '';
++  static int _sequence = 0;
++  static void _report(String message) {
++    final t = DateTime.now();
++    lastStatus = "${t.hour}:${t.minute.toString().padLeft(2, '0')} · $message";
++    _events.add(lastStatus);
++  }
++
++  static bool siteRead(String title, bool eligible, bool? local) =>
++      local ??
++      (eligible &&
++          RegExp(r'(?:^|\n)\[Прочитано на ReManga\](?:\s|$)').hasMatch(title));
++
 +  static final _links = Expando<ReMangaCompletion>();
-+  final Future<void> Function() _send;
++  final Future<void> Function()? _send;
++  void Function(int)? _verify;
++  static void onSent(Object pages, void Function(int) verify) {
++    _links[pages]?._verify = verify;
++  }
++
++  static void checked(Map<String, int> batch, Set<String> viewed) {
++    if (!batch.containsValue(_sequence)) return;
++    final n = batch.keys.where(viewed.contains).length;
++    _report(
++      n == batch.length
++          ? 'ReManga подтвердила $n из ${batch.length}.'
++          : 'Подтверждено $n из ${batch.length}. Проверьте вход и настройку «Отметки ReManga».',
++    );
++  }
++
 +  bool _used = false;
 +  ReMangaCompletion._(this._send);
 +
@@ -166,12 +284,19 @@ index 0000000..2aed7e4
 +    Object? marker,
 +    Future<void> Function(String) send,
 +  ) {
-+    if (source != '2310050891939828026' ||
-+        marker is! String ||
++    if (source != '2310050891939828026') return;
++    if (marker is! String ||
 +        !RegExp(r'^/kuchie-read/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$')
-+            .hasMatch(marker))
++            .hasMatch(marker)) {
++      _links[pages] = ReMangaCompletion._(null);
 +      return;
++    }
 +    _links[pages] = ReMangaCompletion._(() => send(marker));
++  }
++
++  static bool needsFreshPages(Object pages) {
++    final link = _links[pages];
++    return link != null && (link._send == null || link._used);
 +  }
 +
 +  static void copy(Object from, Object to) {
@@ -182,9 +307,23 @@ index 0000000..2aed7e4
 +    final link = _links[pages];
 +    if (link == null || link._used) return;
 +    link._used = true;
++    final seq = ++_sequence;
++    final send = link._send;
++    if (send == null) {
++      _report(
++        'Без отправки. Нет подтверждения источника. Проверьте вход и автоотметку. Страницы ExManga исключены.',
++      );
++      return;
++    }
++    _report('Передаём отметку…');
 +    try {
-+      await link._send();
-+    } on Exception {
++      await send().timeout(const Duration(seconds: 45));
++      if (seq == _sequence)
++        _report('Запрос передан. Проверим отметки после выхода из читалки.');
++      link._verify?.call(seq);
++    } catch (_) {
++      if (seq == _sequence)
++        _report('Отправка не подтверждена. Проверьте сеть и вход на ReManga.');
 +      // Never replay an ambiguous write or block a local save.
 +    }
 +  }
@@ -253,10 +392,10 @@ index 6074220..472c6eb 100644
    useEffect(
 diff --git a/tool/check_remanga.dart b/tool/check_remanga.dart
 new file mode 100644
-index 0000000..e18e1ef
+index 0000000..7be6c18
 --- /dev/null
 +++ b/tool/check_remanga.dart
-@@ -0,0 +1,34 @@
+@@ -0,0 +1,65 @@
 +import '../lib/src/features/local_collection/data/remanga_completion.dart';
 +
 +Future<void> main() async {
@@ -284,10 +423,41 @@ index 0000000..e18e1ef
 +    await ReMangaCompletion.finish(other);
 +  }
 +  if (count != 0) throw StateError('Unexpected write');
++  if (ReMangaCompletion.needsFreshPages(preview) ||
++      ReMangaCompletion.needsFreshPages(Object()))
++    throw StateError('Fresh or unrelated preview');
++  final sent = <int>[];
++  ReMangaCompletion.onSent(loaded, sent.add);
 +  await Future.wait([
 +    ReMangaCompletion.finish(loaded),
 +    ReMangaCompletion.finish(preview),
 +  ]);
 +  if (count != 1) throw StateError('Expected one write');
++  ReMangaCompletion.checked({'12': sent.single - 1, '13': sent.single}, {'12'});
++  if (!ReMangaCompletion.lastStatus.contains('1 из 2'))
++    throw StateError('Partial');
++  ReMangaCompletion.checked({'13': sent.single}, {'13'});
++  if (!ReMangaCompletion.lastStatus.contains('1 из 1'))
++    throw StateError('Confirmed');
++  if (!ReMangaCompletion.needsFreshPages(preview))
++    throw StateError('Used preview');
++  final bad = Object();
++  ReMangaCompletion.bind(bad, id, marker, (_) async {
++    count++;
++    throw StateError('private');
++  });
++  await ReMangaCompletion.finish(bad);
++  await ReMangaCompletion.finish(bad);
++  if (count != 2 ||
++      !ReMangaCompletion.lastStatus.contains('не подтверждена') ||
++      ReMangaCompletion.lastStatus.contains('private'))
++    throw StateError('Error handling');
++  const label = 'Глава 10\n[Прочитано на ReManga] Название';
++  if (!ReMangaCompletion.siteRead(label, true, null) ||
++      ReMangaCompletion.siteRead(label, false, null) ||
++      ReMangaCompletion.siteRead(label, true, false) ||
++      ReMangaCompletion.siteRead('Глава 12', true, null) ||
++      !ReMangaCompletion.siteRead('Глава 12', true, true))
++    throw StateError('Read state');
 +  print('Completion tests passed');
 +}

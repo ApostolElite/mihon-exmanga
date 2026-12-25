@@ -193,7 +193,7 @@ index c6fc56b..14fe32e 100644
      'hasDuplicateChapters': false,
      'chaptersAge': null,
 diff --git a/lib/src/features/local_collection/data/local_manga_book_repository.dart b/lib/src/features/local_collection/data/local_manga_book_repository.dart
-index 9b21ec4..9b9ec1a 100644
+index 9b21ec4..3747356 100644
 --- a/lib/src/features/local_collection/data/local_manga_book_repository.dart
 +++ b/lib/src/features/local_collection/data/local_manga_book_repository.dart
 @@ -24,6 +24,7 @@ import '../../sync/controller/server_only_series.dart';
@@ -215,7 +215,26 @@ index 9b21ec4..9b9ec1a 100644
      localHistoryIndexProvider.future,
    )).series[localLibraryId(seriesId)];
  
-@@ -547,6 +550,9 @@ class LocalMangaBookRepository extends MangaBookRepository {
+@@ -471,7 +474,8 @@ class LocalMangaBookRepository extends MangaBookRepository {
+       final pageCount = kept?.pages.length ?? read?.pageCount ?? 0;
+       // Without a page count a finished chapter looks part-way through a
+       // re-read; getChapter still resumes at its page.
+-      final page = pageCount == 0 && (mark?.read ?? false)
++      final done = ReMangaCompletion.siteRead(title, reDir(series) != null, mark?.read);
++      final page = pageCount == 0 && done
+           ? 0
+           : read?.progress ?? kept?.progress ?? 0;
+       final lastReadAt = read?.lastReadAt ?? keptReadAt;
+@@ -493,7 +497,7 @@ class LocalMangaBookRepository extends MangaBookRepository {
+             '__typename': 'ChapterUserType',
+             'isBookmarked': mark?.bookmarked ?? kept?.bookmarked ?? false,
+             'isDownloaded': kept != null,
+-            'isRead': mark?.read ?? false,
++            'isRead': done,
+             'lastPageRead': page,
+             'lastReadAt': '${lastReadAt?.millisecondsSinceEpoch ?? 0}',
+           },
+@@ -547,6 +551,9 @@ class LocalMangaBookRepository extends MangaBookRepository {
      if (fresh) {
        failed ? _failedChecks.add(mangaId) : _failedChecks.remove(mangaId);
      }
@@ -225,7 +244,7 @@ index 9b21ec4..9b9ec1a 100644
      return rows;
    }
  
-@@ -789,6 +795,19 @@ class LocalMangaBookRepository extends MangaBookRepository {
+@@ -789,6 +796,20 @@ class LocalMangaBookRepository extends MangaBookRepository {
          }
        }
      }
@@ -235,7 +254,8 @@ index 9b21ec4..9b9ec1a 100644
 +        final known=_chapters[id];
 +        if(known!=null){
 +          final marks=await services.catalog.chapterMarks(id);
-+          sync.remember(id,known.where((c)=>marks[c.id]?.read==true).length,known.length);
++          final eligible = known.isNotEmpty && _sources[id]?.extension.id.endsWith(reSource) == true;
++          sync.remember(id,known.where((c)=>ReMangaCompletion.siteRead(c.title,eligible,marks[c.id]?.read)).length,known.length);
 +        }
 +        if(_ref.mounted && patch.isRead==true){
 +          sync.afterRead(_ref.read(localLibraryIndexProvider).value?.series[localLibraryId(id)]);
@@ -581,10 +601,10 @@ index 0000000..5def8a2
 +}
 diff --git a/lib/src/features/local_collection/data/remanga_sync.dart b/lib/src/features/local_collection/data/remanga_sync.dart
 new file mode 100644
-index 0000000..06cdcc1
+index 0000000..9a4ccd3
 --- /dev/null
 +++ b/lib/src/features/local_collection/data/remanga_sync.dart
-@@ -0,0 +1,553 @@
+@@ -0,0 +1,562 @@
 +// Mozilla Public License 2.0, https://mozilla.org/MPL/2.0/
 +import 'dart:async';
 +import 'dart:convert';
@@ -601,6 +621,7 @@ index 0000000..06cdcc1
 +import 'local_network_settings.dart';
 +import 'local_sources.dart';
 +import 'remanga_shelves.dart';
++import 'remanga_completion.dart';
 +
 +const reSource = ':2310050891939828026';
 +String? reDir(LocalSeries? book) {
@@ -933,7 +954,7 @@ index 0000000..06cdcc1
 +        final marks = await svc.catalog.chapterMarks(book.id);
 +        final read = {
 +          for (final ch in book.chapters)
-+            if (ch.lastReadAt != null) ch.id,
++            if (marks[ch.id]?.read ?? (ch.lastReadAt != null)) ch.id,
 +          for (final m in marks.entries)
 +            if (m.value.read == true) m.key,
 +        };
@@ -945,7 +966,15 @@ index 0000000..06cdcc1
 +            src.extension,
 +            src.manga,
 +          );
-+          if (saved != null) ids.addAll(saved.map((c) => c.id));
++          if (saved != null) {
++            final eligible = reDir(book) != null;
++            for (final c in saved) {
++              ids.add(c.id);
++              if (ReMangaCompletion.siteRead(c.title, eligible, marks[c.id]?.read)) {
++                read.add(c.id);
++              }
++            }
++          }
 +        }
 +        if (!dead && !counts.containsKey(book.id))
 +          remember(book.id, ids.intersection(read).length, ids.length);
@@ -1174,10 +1203,10 @@ index 791494e..815e0f1 100644
            listenable: preferences.updates,
 diff --git a/lib/src/features/local_collection/presentation/remanga_library.dart b/lib/src/features/local_collection/presentation/remanga_library.dart
 new file mode 100644
-index 0000000..1b59ec4
+index 0000000..77e8fd8
 --- /dev/null
 +++ b/lib/src/features/local_collection/presentation/remanga_library.dart
-@@ -0,0 +1,396 @@
+@@ -0,0 +1,495 @@
 +// Mozilla Public License 2.0, https://mozilla.org/MPL/2.0/
 +import 'package:material_ui/material_ui.dart';
 +import 'package:hooks_riverpod/hooks_riverpod.dart';
@@ -1186,6 +1215,7 @@ index 0000000..1b59ec4
 +import '../data/local_library_bridge.dart';
 +import '../data/remanga_shelves.dart';
 +import '../data/remanga_sync.dart';
++import '../data/remanga_completion.dart';
 +
 +Color translationColor(String name) => switch (name) {
 +  'Закончен' => const Color(0xff24b47e),
@@ -1243,6 +1273,7 @@ index 0000000..1b59ec4
 +                  ? (v) => sync.setOption('library', v)
 +                  : null,
 +            ),
++            const ReReadOptions(),
 +            if (sync.enabled) ...[
 +              if (sync.busy) const LinearProgressIndicator(),
 +              ListTile(
@@ -1574,6 +1605,103 @@ index 0000000..1b59ec4
 +    );
 +  }
 +}
++
++class ReReadOptions extends ConsumerStatefulWidget {
++  const ReReadOptions({super.key});
++  @override
++  ConsumerState<ReReadOptions> createState() => _ReReadOptionsState();
++}
++
++class _ReReadOptionsState extends ConsumerState<ReReadOptions> {
++  bool busy = true;
++  bool enabled = false;
++  String? error;
++
++  @override
++  void initState() {
++    super.initState();
++    load();
++  }
++
++  Future<void> load([bool? desired]) async {
++    if (mounted && !busy)
++      setState(() {
++        busy = true;
++        error = null;
++      });
++    const limit = Duration(seconds: 15);
++    try {
++      final svc = await ref.read(reSyncProvider).services().timeout(limit);
++      final sources = svc.sources;
++      final ext = (await sources.sources().timeout(limit))
++          .where((x) => x.enabled && x.id.endsWith(reSource))
++          .firstOrNull;
++      if (ext == null) {
++        error = 'Включите источник ExManga и нажмите сюда для проверки.';
++        return;
++      }
++      if (desired != null) {
++        final prefs = await sources.sourcePreferences(ext.id).timeout(limit);
++        final pref = prefs.where((p) => p.key == 're_auto_read').firstOrNull;
++        if (pref == null) {
++          error = 'Обновите расширение ExManga и нажмите сюда для проверки.';
++          return;
++        }
++        if (!mounted) return;
++        await sources
++            .setSourcePreference(ext.id, pref.withChecked(desired))
++            .timeout(limit);
++      }
++      enabled = await sources.autoMarkReManga(ext.id).timeout(limit);
++      if (desired != null && enabled != desired) {
++        error = 'Настройка не сохранилась. Нажмите для проверки.';
++      }
++    } catch (_) {
++      error = 'Не удалось проверить настройку. Нажмите, чтобы повторить.';
++    } finally {
++      if (mounted) setState(() => busy = false);
++    }
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    const title = Text('Автоотметка на ReManga');
++    return Column(
++      children: [
++        if (error != null)
++          ListTile(
++            title: title,
++            subtitle: Text(error ?? ''),
++            onTap: () => load(),
++          )
++        else
++          SwitchListTile.adaptive(
++            title: title,
++            value: enabled,
++            subtitle: Text(
++              busy
++                  ? 'Проверяем настройку источника…'
++                  : enabled
++                  ? 'Откройте главу заново после включения. Отметка отправляется на последней странице. Офлайн и ExManga исключены.'
++                  : 'Войдите на сайт через WebView. Включите для отправки прочитанных онлайн глав ReManga.',
++            ),
++            onChanged: busy ? null : (v) => load(v),
++          ),
++        StreamBuilder<String>(
++          stream: ReMangaCompletion.events,
++          initialData: ReMangaCompletion.lastStatus,
++          builder: (_, state) => (state.data ?? '').isEmpty
++              ? const SizedBox.shrink()
++              : ListTile(
++                  dense: true,
++                  title: const Text('Последняя глава за сеанс'),
++                  subtitle: Text(state.data ?? ''),
++                ),
++        ),
++      ],
++    );
++  }
++}
 diff --git a/lib/src/widgets/app_error_app.dart b/lib/src/widgets/app_error_app.dart
 index dee17ec..91eaf45 100644
 --- a/lib/src/widgets/app_error_app.dart
@@ -1860,10 +1988,10 @@ index dee17ec..91eaf45 100644
  }
 diff --git a/test/remanga_ui_test.dart b/test/remanga_ui_test.dart
 new file mode 100644
-index 0000000..61a059c
+index 0000000..f0d5558
 --- /dev/null
 +++ b/test/remanga_ui_test.dart
-@@ -0,0 +1,189 @@
+@@ -0,0 +1,194 @@
 +// Mozilla Public License 2.0, https://mozilla.org/MPL/2.0/
 +import 'package:flutter_test/flutter_test.dart';
 +import 'package:flutter/services.dart';
@@ -2009,6 +2137,11 @@ index 0000000..61a059c
 +      expect(tester.takeException(), isNull);
 +      expect(find.textContaining('09:07'), findsOneWidget);
 +      expect(find.text('Читаю'), findsOneWidget);
++      expect(find.text('Автоотметка на ReManga'), findsOneWidget);
++      expect(
++        find.textContaining('Не удалось проверить настройку'),
++        findsOneWidget,
++      );
 +      await tester.pageBack();
 +      await tester.pumpAndSettle();
 +      expect(tester.takeException(), isNull);
