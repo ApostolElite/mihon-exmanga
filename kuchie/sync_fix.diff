@@ -1,0 +1,469 @@
+diff --git a/lib/src/features/library/presentation/library/widgets/edit_mangas_category_dialog.dart b/lib/src/features/library/presentation/library/widgets/edit_mangas_category_dialog.dart
+index 3ef0fc8..8995367 100644
+--- a/lib/src/features/library/presentation/library/widgets/edit_mangas_category_dialog.dart
++++ b/lib/src/features/library/presentation/library/widgets/edit_mangas_category_dialog.dart
+@@ -68,7 +68,11 @@ class EditMangasCategoryDialog extends HookConsumerWidget {
+       final toast = ref.read(toastProvider);
+       try {
+         if (ref.read(localLibraryActiveProvider)) {
+-          // Local mode: this iPhone's catalog.
++          final container = ProviderScope.containerOf(context, listen: false);
++          for (final manga in mangas) {
++            await applyPickedShelf(container, manga.id, addTo);
++          }
++          if (!context.mounted) return;
+           await updateLocalSeriesCategories(
+             await ref.read(localCollectionServicesProvider.future),
+             await ref.read(localLibraryIndexProvider.future),
+diff --git a/lib/src/features/local_collection/data/local_catalog.dart b/lib/src/features/local_collection/data/local_catalog.dart
+index 1857891..bac4057 100644
+--- a/lib/src/features/local_collection/data/local_catalog.dart
++++ b/lib/src/features/local_collection/data/local_catalog.dart
+@@ -1569,6 +1569,44 @@ class LocalCatalog {
+     });
+   });
+ 
++  // The UI index also contains remote shelves. Only real category rows
++  // participate in local membership, including during a concurrent rename.
++  Future<void> editMembership(
++    LocalSeries book, Set<String> add, Set<String> remove,
++  ) => _metadata.run(() => _touching([book.id], () async {
++    final db = await _database;
++    await db.transaction(() async {
++      final names = (await db.customSelect('SELECT name FROM categories').get())
++          .map((row) => row.read<String>('name')).toSet();
++      final added = add.intersection(names)..removeAll(remove);
++      final removed = remove.intersection(names);
++      if (added.isEmpty && removed.isEmpty) return;
++      if (added.isNotEmpty) {
++        final created = await db.customUpdate(
++          'INSERT INTO series (id, title, source, in_library) '
++          'VALUES (?, ?, ?, 1) ON CONFLICT(id) DO NOTHING',
++          variables: [
++            Variable.withString(book.id),
++            Variable.withString(book.title),
++            Variable<String>(_encodeSeriesSource(book.source)),
++          ],
++        );
++        if (created > 0) await _journal(db, SyncRecordKind.series, [book.id]);
++      }
++      var changed = 0;
++      for (final name in {...added, ...removed}) {
++        changed += await db.customUpdate(
++          added.contains(name)
++              ? 'INSERT INTO series_categories (series_id, name) VALUES (?, ?) '
++                'ON CONFLICT DO NOTHING'
++              : 'DELETE FROM series_categories WHERE series_id = ? AND name = ?',
++          variables: [Variable.withString(book.id), Variable.withString(name)],
++        );
++      }
++      if (changed > 0) await _journal(db, SyncRecordKind.membership, [book.id]);
++    });
++  }));
++
+   Future<void> setCategories(String seriesId, List<String> categories) {
+     final names = categories
+         .map((name) => _nonEmptyName(name, 'category'))
+diff --git a/lib/src/features/local_collection/data/local_library_bridge.dart b/lib/src/features/local_collection/data/local_library_bridge.dart
+index 14fe32e..3adf73d 100644
+--- a/lib/src/features/local_collection/data/local_library_bridge.dart
++++ b/lib/src/features/local_collection/data/local_library_bridge.dart
+@@ -594,6 +594,46 @@ final localLibraryActionsProvider = Provider<LocalLibraryActions>(
+   (ref) => LocalLibraryActions(),
+ );
+ 
++// Only explicit selections may mutate a bookmark. Copying categories,
++// merging sources and clearing local membership never write to the site.
++Future<void> applyPickedShelf(
++  ProviderContainer container, int id, Iterable<int> selected,
++) async {
++  if (selected.isEmpty || !container.read(localLibraryActiveProvider)) return;
++  final sync = container.read(reSyncProvider);
++  final snap = sync.snapshot;
++  if (snap == null || !sync.enabled) return;
++  final targets = {
++    for (final entry in snap.names.entries)
++      if (selected.contains(localCategoryId('ReManga · ${entry.value}')))
++        entry.key,
++  };
++  if (targets.isEmpty) return;
++  final services = await container.read(localCollectionServicesProvider.future);
++  final local = await services.catalog.categories();
++  targets.removeWhere((key) => local.contains('ReManga · ${snap.names[key]}'));
++  if (targets.isEmpty) return;
++  if (targets.length > 1) throw StateError('Выберите один раздел ReManga.');
++  final index = await container.read(localLibraryIndexProvider.future);
++  final book = index.series[id];
++  final dir = reDir(book);
++  if (book == null || dir == null) {
++    throw StateError('Для этого источника недоступны закладки ReManga.');
++  }
++  if (sync.dead || sync.busy || !sync.enabled || sync.snapshot != snap) {
++    throw StateError('Закладки обновляются. Повторите выбор раздела.');
++  }
++  final row = snap.of(book);
++  if (row?['shelf'] == targets.single) return;
++  await sync.refresh(
++    change: row ?? {'dir': dir, 'title': book.title, 'cover': book.source?.cover?.toString()},
++    target: targets.single,
++  );
++  if (sync.snapshot?.of(book)?['shelf'] != targets.single) {
++    throw StateError(sync.error ?? 'Не удалось подтвердить закладку ReManga.');
++  }
++}
++
+ /// Adds the series [ids] to [addTo] and takes them out of [removeFrom], by
+ /// the Library's category numbers.
+ Future<void> updateLocalSeriesCategories(
+@@ -611,8 +651,7 @@ Future<void> updateLocalSeriesCategories(
+   for (final id in ids) {
+     final series = index.series[id];
+     if (series == null) continue;
+-    final next = {...series.categories, ...add}..removeAll(remove);
+-    await services.catalog.setCategories(series.id, next.toList());
++    await services.catalog.editMembership(series, add, remove);
+   }
+ }
+ 
+diff --git a/lib/src/features/local_collection/data/local_manga_book_repository.dart b/lib/src/features/local_collection/data/local_manga_book_repository.dart
+index 91dddcc..1abef33 100644
+--- a/lib/src/features/local_collection/data/local_manga_book_repository.dart
++++ b/lib/src/features/local_collection/data/local_manga_book_repository.dart
+@@ -699,13 +699,36 @@ class LocalMangaBookRepository extends MangaBookRepository {
+           final services = await _services;
+           final source = await _source(services, series);
+           if (source != null && _ref.mounted) {
+-            final items = await services.sources.chapters(
+-              source.extension.id, source.manga,
+-            ).timeout(const Duration(seconds: 60));
++            final sync = _ref.read(reSyncProvider);
++            final owner = sync.session;
++            var items = <LocalSourceChapter>[];
++            for (var attempt = 0; attempt < 2; attempt++) {
++              if (attempt > 0) {
++                await Future<void>.delayed(const Duration(seconds: 4));
++                if (!_ref.mounted) return;
++                if (owner != sync.session) break;
++                if (LocalReaderSession._open > 0) break;
++              }
++              try {
++                final answer = await services.sources.chapters(
++                  source.extension.id, source.manga,
++                ).timeout(const Duration(seconds: 60));
++                if (!_ref.mounted) return;
++                if (owner != sync.session) break;
++                if (answer.isEmpty) continue;
++                items = answer;
++                viewed = {for (final item in items)
++                  if (ReMangaCompletion.siteRead(item.title, true, null)) item.id};
++                if (viewed.containsAll(batch.keys)) break;
++              } catch (_) {
++                // Retry a read, never the chapter grant.
++              }
++            }
+             if (!_ref.mounted) return;
++            if (owner != sync.session) continue;
++            sync.afterRead(series);
+             if (items.isNotEmpty) {
+-              viewed = {for (final item in items)
+-                if (ReMangaCompletion.siteRead(item.title, true, null)) item.id};
++              sync.observeList(series, items, owner);
+               _chapters[id] = items;
+               _savedListings.remove(mangaId);
+               _ref.invalidate(mangaChapterListProvider(mangaId: mangaId));
+diff --git a/lib/src/features/local_collection/data/remanga_completion.dart b/lib/src/features/local_collection/data/remanga_completion.dart
+index 7c06b5d..2fd9a5a 100644
+--- a/lib/src/features/local_collection/data/remanga_completion.dart
++++ b/lib/src/features/local_collection/data/remanga_completion.dart
+@@ -81,11 +81,12 @@ class ReMangaCompletion {
+       await send().timeout(const Duration(seconds: 45));
+       if (seq == _sequence)
+         _report('Запрос передан. Проверим отметки после выхода из читалки.');
+-      link._verify?.call(seq);
+     } catch (_) {
+       if (seq == _sequence)
+         _report('Отправка не подтверждена. Проверьте сеть и вход на ReManga.');
+-      // Never replay an ambiguous write or block a local save.
++    } finally {
++      // A lost response can still mean a successful write. Only read back.
++      link._verify?.call(seq);
+     }
+   }
+ }
+diff --git a/lib/src/features/local_collection/data/remanga_shelves.dart b/lib/src/features/local_collection/data/remanga_shelves.dart
+index a3392ef..9073e0c 100644
+--- a/lib/src/features/local_collection/data/remanga_shelves.dart
++++ b/lib/src/features/local_collection/data/remanga_shelves.dart
+@@ -246,19 +246,16 @@ class ReShelfStore {
+   // from opening the title or increment the counter for an ExManga fallback.
+   Future<Json> recheck(Json data, Json item) async {
+     if (item['shelf'] == null) return data;
+-    final response = await page(
+-      data['user'] as int,
+-      item['shelf'] as int,
+-      (item['page'] as int?) ?? 1,
+-    );
+     final fresh = <int, Json>{};
+-    for (final row in (response['results'] as List).cast<Json>()) {
+-      final updated = card(
+-        row,
+-        item['shelf'] as int,
+-        (item['page'] as int?) ?? 1,
+-      );
+-      fresh[updated['id'] as int] = updated;
++    final savedPage = number(item['page']) ?? 1;
++    // A new release may have moved the title to the first page.
++    for (final p in {if (savedPage > 0) savedPage, 1}) {
++      final response = await page(data['user'] as int, item['shelf'] as int, p);
++      for (final row in (response['results'] as List).cast<Json>()) {
++        final updated = card(row, item['shelf'] as int, p);
++        fresh[updated['id'] as int] = updated;
++      }
++      if (fresh.containsKey(item['id'])) break;
+     }
+     for (final old in (data['items'] as List).cast<Json>()) {
+       final newItem = fresh[old['id']];
+diff --git a/lib/src/features/local_collection/data/remanga_sync.dart b/lib/src/features/local_collection/data/remanga_sync.dart
+index c712a5b..968e2b8 100644
+--- a/lib/src/features/local_collection/data/remanga_sync.dart
++++ b/lib/src/features/local_collection/data/remanga_sync.dart
+@@ -182,6 +182,7 @@ class ReSync extends ChangeNotifier with WidgetsBindingObserver {
+   final _labels = <String, int>{};
+   final _loadedCounts = <String>{};
+   void _clearProgress() {
++    _stopChecks();
+     _positions.clear();
+     _verified.clear();
+     _labels.clear();
+@@ -358,9 +359,7 @@ class ReSync extends ChangeNotifier with WidgetsBindingObserver {
+     dead = true;
+     generation++;
+     timer?.cancel();
+-    for (final t in timers.values) {
+-      t.cancel();
+-    }
++    _stopChecks();
+     WidgetsBinding.instance.removeObserver(this);
+     super.dispose();
+   }
+@@ -388,6 +387,7 @@ class ReSync extends ChangeNotifier with WidgetsBindingObserver {
+   }
+ 
+   void cancel() {
++    _stopChecks();
+     generation++;
+     busy = false;
+     emit();
+@@ -520,17 +520,41 @@ class ReSync extends ChangeNotifier with WidgetsBindingObserver {
+     });
+   }
+ 
++  final _waiting = <String>{};
++
++  void _stopChecks() {
++    for (final t in timers.values) {
++      t.cancel();
++    }
++    timers.clear();
++    _waiting.clear();
++  }
++
+   void afterRead(LocalSeries? book) {
+-    final dir = reDir(book);
+-    if (dir == null || !enabled) return;
++    final path = reDir(book);
++    if (path == null || dead || !enabled) return;
++    final dir = reKey(path);
+     timers.remove(dir)?.cancel();
++    _waiting.remove(dir);
+     timers[dir] = Timer(const Duration(seconds: 5), () {
+       timers.remove(dir);
+-      final x = snapshot?.rows[reKey(dir)];
+-      if (x != null && x['page'] != null) unawaited(refresh(page: x));
++      _waiting.add(dir);
++      _drainChecks();
+     });
+   }
+ 
++  void _drainChecks() {
++    while (!dead && enabled && !busy && _waiting.isNotEmpty) {
++      final dir = _waiting.first;
++      _waiting.remove(dir);
++      final item = snapshot?.rows[dir];
++      if (item != null) {
++        unawaited(refresh(page: item));
++        return;
++      }
++    }
++  }
++
+   Future<String?> token() async => sessionToken(
+     await LocalNetworkSettings.instance
+         .siteCookies(Uri.parse('https://remanga.org'))
+@@ -698,6 +722,7 @@ class ReSync extends ChangeNotifier with WidgetsBindingObserver {
+     } finally {
+       if (active()) {
+         busy = false;
++        if (_waiting.isNotEmpty) scheduleMicrotask(_drainChecks);
+         emit();
+         if (pending.isNotEmpty) scheduleMicrotask(drain);
+       }
+diff --git a/lib/src/features/manga_book/presentation/manga_details/widgets/add_to_library_category.dart b/lib/src/features/manga_book/presentation/manga_details/widgets/add_to_library_category.dart
+index 4216a3f..32b2b44 100644
+--- a/lib/src/features/manga_book/presentation/manga_details/widgets/add_to_library_category.dart
++++ b/lib/src/features/manga_book/presentation/manga_details/widgets/add_to_library_category.dart
+@@ -125,6 +125,7 @@ Future<bool> _addToLibrary(
+   if (match.isNotEmpty) {
+     write = () async {
+       await repo.addMangaToLibrary(mangaId);
++      await applyPickedShelf(container, mangaId, [match.first.id]);
+       await repo.addMangaToCategory(mangaId, match.first.id);
+     };
+   } else if (pref == 0 || categories.isEmpty) {
+@@ -142,6 +143,7 @@ Future<bool> _addToLibrary(
+     if (picked == null) return false; // cancelled
+     write = () async {
+       await repo.addMangaToLibrary(mangaId);
++      await applyPickedShelf(container, mangaId, picked);
+       // One request sets the exact choice, including any server auto-assignment.
+       await repo.updateMangasCategories(
+         [mangaId],
+@@ -195,6 +197,7 @@ Future<void> editMangaLibraryCategories(
+   final addTo = picked.difference(before).toList();
+   final removeFrom = before.difference(picked).toList();
+   if (addTo.isEmpty && removeFrom.isEmpty) return;
++  await applyPickedShelf(container, mangaId, addTo);
+   await repo.updateMangasCategories(
+     [mangaId],
+     addTo: addTo,
+diff --git a/test/remanga_ui_test.dart b/test/remanga_ui_test.dart
+index 750f145..c72c029 100644
+--- a/test/remanga_ui_test.dart
++++ b/test/remanga_ui_test.dart
+@@ -1,4 +1,7 @@
+ // Mozilla Public License 2.0, https://mozilla.org/MPL/2.0/
++import 'dart:async';
++import 'dart:io';
++
+ import 'package:flutter_test/flutter_test.dart';
+ import 'package:flutter/services.dart';
+ import 'package:kuchie/src/widgets/app_error_app.dart';
+@@ -9,12 +12,85 @@ import 'package:kuchie/src/features/local_collection/presentation/remanga_librar
+ import 'package:kuchie/src/widgets/manga_cover/widgets/badge_editor.dart';
+ 
+ import 'package:kuchie/src/features/local_collection/data/local_catalog.dart'
+-    show LocalSeries, LocalSeriesSource;
++    show LocalCatalog, LocalSeries, LocalSeriesSource;
+ 
+ import 'package:kuchie/src/widgets/manga_cover/widgets/manga_badges.dart'
+     show ShelfPill, shelfBase, shelfKey;
+ 
+ void main() {
++  test(
++    'SQLite keeps local membership separate from projected shelves',
++    () async {
++      final root = await Directory.systemTemp.createTemp();
++      addTearDown(() => root.delete(recursive: true));
++      final db = LocalCatalog(Directory('${root.path}/catalog'));
++      addTearDown(db.close);
++      const shelf = 'ReManga · Читаю';
++      final book = LocalSeries(
++        id: 'a',
++        title: 'A',
++        chapters: [],
++        categories: [shelf],
++      );
++      await db.createCategory('A');
++      await db.createCategory('B');
++      await db.editMembership(book, {shelf}, {});
++      expect(await db.find('a'), isNull);
++      await db.editMembership(book, {shelf, 'A'}, {});
++      await db.editMembership(book, {'B'}, {});
++      expect((await db.find('a'))!.categories, unorderedEquals(['A', 'B']));
++      await db.deleteCategory('B');
++      await db.editMembership(book, {'B', shelf}, {});
++      expect((await db.find('a'))!.categories, ['A']);
++      await db.editMembership(book, {}, {'A', shelf});
++      expect((await db.find('a'))!.categories, isEmpty);
++    },
++  );
++
++  testWidgets('Reader checks wait for busy sync and coalesce by title', (
++    tester,
++  ) async {
++    final gate = Completer<void>();
++    var calls = 0;
++    final sync =
++        ReSync(() async {
++            calls++;
++            await gate.future;
++            throw StateError('offline');
++          })
++          ..enabled = true
++          ..snapshot = ReSnapshot({
++            'items': [
++              {'dir': 'a', 'page': null},
++              {'dir': 'b', 'page': 2},
++            ],
++            'shelves': [],
++          });
++    addTearDown(sync.dispose);
++    final run = sync.refresh();
++    for (final id in ['a', 'b', 'a']) {
++      sync.afterRead(
++        LocalSeries(
++          id: id,
++          title: id,
++          chapters: [],
++          source: LocalSeriesSource(
++            sourceId: 'extension$reSource',
++            mangaId: id,
++            locator: '/manga/$id',
++          ),
++        ),
++      );
++    }
++    await tester.pump(const Duration(seconds: 6));
++    expect(calls, 1);
++    gate.complete();
++    await run;
++    await tester.pump();
++    expect(calls, 3);
++    expect(sync.busy, isFalse);
++  });
++
+   testWidgets('Shelf magnet, cancel, edge buttons and narrow custom labels', (
+     tester,
+   ) async {
+diff --git a/tool/check_remanga.dart b/tool/check_remanga.dart
+index 7be6c18..4b2768c 100644
+--- a/tool/check_remanga.dart
++++ b/tool/check_remanga.dart
+@@ -48,9 +48,11 @@ Future<void> main() async {
+     count++;
+     throw StateError('private');
+   });
++  ReMangaCompletion.onSent(bad, sent.add);
+   await ReMangaCompletion.finish(bad);
+   await ReMangaCompletion.finish(bad);
+-  if (count != 2 ||
++  if (sent.length != 2 ||
++      count != 2 ||
+       !ReMangaCompletion.lastStatus.contains('не подтверждена') ||
+       ReMangaCompletion.lastStatus.contains('private'))
+     throw StateError('Error handling');
+diff --git a/tool/check_shelves.dart b/tool/check_shelves.dart
+index 7955812..d3e133b 100644
+--- a/tool/check_shelves.dart
++++ b/tool/check_shelves.dart
+@@ -190,6 +190,10 @@ Future<void> main() async {
+     expect(pages == 2 && writes == 0, 'cache must skip unchanged lists');
+     await store.recheck(cache, item);
+     expect(pages == 3, 'recheck one page');
++    await store.recheck(cache, {...item, 'page': null});
++    expect(pages == 4, 'new bookmark has no page yet');
++    final shifted = await store.recheck(cache, {...item, 'page': 2});
++    expect(pages == 6 && shifted['items'][0]['page'] == 1, 'moved to page one');
+     count = 3;
+     expect(
+       (await store.sync(cache, full: false))['items'].length == 3,
