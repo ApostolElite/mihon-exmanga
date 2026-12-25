@@ -56,7 +56,8 @@ jobs:
         run: |
           test "$(sed -n 's/^version: *\([^+]*\).*/\1/p' pubspec.yaml)" = "$VERSION"
           git apply ../extension/kuchie/*.patch
-          git apply --check ../extension/kuchie/progress.diff
+          git apply ../extension/kuchie/progress.diff
+          git apply --check ../extension/kuchie/shelf_badges.diff
           flutter=$(jq -er .flutter .fvmrc)
           [[ "$flutter" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           echo "flutter=$flutter" >> "$GITHUB_OUTPUT"
@@ -70,7 +71,7 @@ jobs:
         if: steps.plan.outputs.build == 'true'
         working-directory: app
         run: |
-          git apply ../extension/kuchie/progress.diff
+          git apply ../extension/kuchie/shelf_badges.diff
           tool/bootstrap
           dart tool/check_shelves.dart
           flutter test --no-pub --reporter expanded test/remanga_ui_test.dart test/src/features/settings/library_badges_page_test.dart
@@ -98,6 +99,7 @@ jobs:
         run: |
           git apply ../extension/kuchie/*.patch
           git apply ../extension/kuchie/progress.diff
+          git apply ../extension/kuchie/shelf_badges.diff
       - uses: maxim-lobanov/setup-xcode@v1
         with:
           xcode-version: latest-stable
