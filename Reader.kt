@@ -40,7 +40,7 @@ internal data class VolumeKey(val branch: Long, val number: String)
 private val volumeName = Regex("""Том\s+(\d+)""", RegexOption.IGNORE_CASE)
 
 internal class Reader(val re: (String) -> JSONObject, val ex: (String) -> Any) {
-    private fun history(dir: String): JSONArray {
+    fun history(dir: String): JSONArray {
         val url = "$EX/manga/history".toHttpUrl().newBuilder().addQueryParameter("dir", dir).build()
         return ex(url.toString()) as? JSONArray ?: throw IOException("ExManga: неверный формат списка глав")
     }
@@ -159,8 +159,9 @@ internal class Reader(val re: (String) -> JSONObject, val ex: (String) -> Any) {
 
     fun pages(id: Long, useEx: Boolean, exId: Long? = null, checkRe: Boolean = false,
         buyLinks: Boolean = true, matched: Boolean = checkRe, dir: String? = null,
+        loaded: (JSONObject) -> Unit = {},
         onRe: (Long) -> Unit = {}): List<String> {
-        fun official() = fromRe(id, buyLinks).also { urls ->
+        fun official() = fromRe(id, buyLinks, loaded).also { urls ->
             if (urls.isNotEmpty() && urls.none {
                 val host = it.toHttpUrl().host
                 host == "exmanga.org" || host.endsWith(".exmanga.org")
@@ -208,21 +209,27 @@ internal class Reader(val re: (String) -> JSONObject, val ex: (String) -> Any) {
         }
     }
 
-    private fun fromRe(id: Long, buyLinks: Boolean): List<String> = readPages("ReManga") {
-        val data = re("$API/titles/chapters/$id/")
-        val locked = data.paywall()
-        if (locked != null) {
-            if (data.optInt("purchase_type") == 3) {
-                val volume = data.text("tome").toIntOrNull()?.let { "Том $it" } ?: "Этот том"
-                val where = if (buyLinks) "Выберите том в описании тайтла." else "Откройте WebView."
-                throw IOException("ReManga · $volume продаётся целиком. $where После покупки обновите тайтл.")
+    private fun fromRe(id: Long, buyLinks: Boolean, loaded: (JSONObject) -> Unit): List<String> {
+        var response: JSONObject? = null
+        val urls = readPages("ReManga") {
+            val data = re("$API/titles/chapters/$id/")
+            val locked = data.paywall()
+            if (locked != null) {
+                if (data.optInt("purchase_type") == 3) {
+                    val volume = data.text("tome").toIntOrNull()?.let { "Том $it" } ?: "Этот том"
+                    val where = if (buyLinks) "Выберите том в описании тайтла." else "Откройте WebView."
+                    throw IOException("ReManga · $volume продаётся целиком. $where После покупки обновите тайтл.")
+                }
+                val badge = locked.badge(PaidView.DATE, System.currentTimeMillis())
+                val where = if (buyLinks && locked.canBuy) "Нажмите номер главы в описании тайтла."
+                    else "Проверьте доступ через WebView."
+                throw IOException("ReManga $badge. $where")
             }
-            val badge = locked.badge(PaidView.DATE, System.currentTimeMillis())
-            val where = if (buyLinks && locked.canBuy) "Нажмите номер главы в описании тайтла."
-                else "Проверьте доступ через WebView."
-            throw IOException("ReManga $badge. $where")
+            response = data
+            data.optJSONArray("pages")
         }
-        data.optJSONArray("pages")
+        try { response?.let(loaded) } catch (_: Exception) { /* Optional, never block reading. */ }
+        return urls
     }
 
     private fun fromEx(id: Long): List<String> = readPages("ExManga") {

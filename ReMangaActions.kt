@@ -12,7 +12,7 @@ internal sealed class SiteChange {
     class Read(val ids: List<Long>) : SiteChange()
 }
 
-private data class Target(val id: Long, val title: String, val chapters: List<Entry>)
+private data class Target(val id: Long, val title: String, val chapters: List<Entry>, val dir: String)
 private data class Pending(val change: SiteChange, val preview: String, val code: String = UUID.randomUUID().toString())
 
 // The source receives no event for adding a favorite or finishing a chapter.
@@ -38,11 +38,11 @@ internal class ReMangaActions(private val client: ReMangaClient, private val inv
         message = ""
     }
 
-    @Synchronized fun remember(id: Long, title: String, rows: List<Entry>, identity: List<Byte>?) {
+    @Synchronized fun remember(id: Long, title: String, rows: List<Entry>, identity: List<Byte>?, dir: String) {
         session()
         if (owner == null || owner != identity || id <= 0) return
         recent.remove(id)
-        recent[id] = Target(id, title, rows.filter { it.branchId > 0 && it.id > 0 })
+        recent[id] = Target(id, title, rows.filter { it.branchId > 0 && it.id > 0 }, dir)
         if (recent.size > 6) recent.remove(recent.keys.first())
     }
 
@@ -73,6 +73,8 @@ internal class ReMangaActions(private val client: ReMangaClient, private val inv
         val preview = rows.joinToString(", ") { it.number }
         return Pending(SiteChange.Read(rows.map { it.id }), "Прочитано (${rows.size}) · $preview")
     }
+
+    @Synchronized fun selectedBook(): Triple<Long,String,String>? { session(); return selected?.takeIf { it.dir.isNotBlank() }?.let { Triple(it.id,it.dir,it.title) } }
 
     @Synchronized fun settings(screen: PreferenceScreen) {
         session()

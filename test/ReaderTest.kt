@@ -30,6 +30,22 @@ private fun testCatalogCache() {
 
 fun main(args: Array<String>) {
     testCatalogCache()
+    val paidFixture = JSONObject("""{"id":85,"title":91,"is_paid":true,"is_bought":true,"user":"secret","pages":[{"link":"https://img.reimg.org/1.jpg","token":"secret"}]}""")
+    fun allowed(c: JSONObject) = runCatching { exportChapter(c, 85, 91) }.getOrNull()
+    check(!checkNotNull(allowed(paidFixture)).toString().contains("secret"))
+    for ((k,v) in listOf("id" to 15,"title" to 88,"is_paid" to false,"is_bought" to false,
+        "is_bought" to "true","pages" to JSONArray())) {
+        check(allowed(JSONObject(paidFixture.toString()).put(k,v)) == null)
+    }
+    for (url in listOf("https://img.reimg.org/a?token=x","https://exmanga.org/a","https://evil.invalid/a",
+        "https://reimg.org.evil.invalid/a","https://a:b@reimg.org/a","http://reimg.org/a")) {
+        paidFixture.getJSONArray("pages").getJSONObject(0).put("link",url)
+        check(allowed(paidFixture) == null)
+    }
+    check(!missingChapter(JSONArray("""[{"id":"85"}]"""),85))
+    check(!missingChapter(JSONArray("""[{}]"""),85))
+    check(missingChapter(JSONArray("""[{"id":86}]"""),85))
+    println("Chapter sharing checks passed")
     check(titlePath("<13.10.2026>naruto_") == "/manga/%3C13.10.2026%3Enaruto_")
     check(cover("/media/a.jpg") == "$SITE/media/a.jpg")
     val title = JSONObject("""{"dir":"a","branches":[{"id":2},{"id":3,"subscribed":true}]}""")

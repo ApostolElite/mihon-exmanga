@@ -242,6 +242,27 @@ internal class ExMangaAccount(
         }
     }
 
+    private val shareHttp = http.newBuilder().retryOnConnectionFailure(false)
+        .authenticator(okhttp3.Authenticator.NONE).callTimeout(12, TimeUnit.SECONDS).build()
+
+    fun shareKey(): String? {
+        val token = session?.token ?: return null
+        return java.security.MessageDigest.getInstance("SHA-256").digest(token.toByteArray())
+            .joinToString("") { "%02x".format(it) }
+    }
+
+    fun upload(identity: Any, content: JSONObject) {
+        val active = session ?: throw IOException()
+        if (!enabled || !verified || active.identity !== identity) throw IOException()
+        val body = JSONObject().put("content", content).toString().toRequestBody("application/json".toMediaType())
+        val req = Request.Builder().url("$EX/chapter").put(body)
+            .header("version", "4.3.0").header("Accept", "application/json")
+            .header("Authorization", "Bearer ${active.token}").build()
+        shareHttp.newCall(req).execute().use {
+            if (!it.isSuccessful || JSONObject(it.body!!.string()).opt("success") != true) throw IOException()
+        }
+    }
+
     private fun request(url: String, active: Session?, form: JSONObject? = null): Any {
         if (!enabled) throw IOException("Включите ExManga в настройках источника")
         val builder = Request.Builder().url(url).header("version", "4.3.0")

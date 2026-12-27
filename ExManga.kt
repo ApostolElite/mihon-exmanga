@@ -51,6 +51,98 @@ class ExManga : HttpSource(), ConfigurableSource {
     }
     private fun re(url: String) = remanga.get(url)
 
+    private val sharePrefs by lazy {
+        Injekt.get<Application>().getSharedPreferences("chapter_consent_$id", Context.MODE_PRIVATE)
+    }
+    private val shareWorker by lazy {
+        java.util.concurrent.ThreadPoolExecutor(1, 1, 10, java.util.concurrent.TimeUnit.SECONDS,
+            java.util.concurrent.ArrayBlockingQueue<Runnable>(12),
+            java.util.concurrent.ThreadFactory { job -> Thread(job, "ExManga-share").apply { isDaemon = true } }
+        ).apply { allowCoreThreadTimeOut(true) }
+    }
+    private val sharing = mutableSetOf<Long>()
+    @Volatile private var shareStatus = "Выберите тайтл выше. Передача страниц при чтении, предзагрузке и скачивании. Только с правом распространения."
+    private fun shareScope(): String? {
+        val re = remanga.cacheIdentity() ?: return null
+        val ex = account.shareKey() ?: return null
+        return ex + "." + re.joinToString("") { "%02x".format(it) }
+    }
+
+    private fun offerChapter(dir: String, chapter: Long, data: JSONObject, scope: String) {
+        val title = (data.optJSONObject("title")?.text("id") ?: data.text("title").ifEmpty { data.text("title_id") })
+            .toLongOrNull() ?: return
+        val permission = "$scope.$title"
+        val owner = account.cacheIdentity ?: return
+        fun allowed() = enabled && owner === account.cacheIdentity && scope == shareScope() &&
+            sharePrefs.getString(permission, "") == dir
+        if (!allowed() || data.opt("is_paid") != true || data.opt("is_bought") != true) return
+        val done = "sent.$title.$chapter"
+        if (sharePrefs.getBoolean(done, false) || !synchronized(sharing) { sharing.add(chapter) }) return
+        try {
+            shareWorker.execute {
+                try {
+                    if (!allowed()) return@execute
+                    val content = exportChapter(data, chapter, title) ?: run {
+                        shareStatus = "Пропуск · не удалось безопасно проверить страницы"
+                        return@execute
+                    }
+                    val history = reader.history(dir)
+                    if (!missingChapter(history, chapter)) {
+                        shareStatus = "Пропуск · глава уже есть или список неполный"
+                        return@execute
+                    }
+                    if (!account.verified) account.checkLogin()
+                    if (!allowed() || !account.verified) return@execute
+                    account.upload(owner, content)
+                    sharePrefs.edit().putBoolean(done, true).commit()
+                    shareStatus = "ExManga приняла главу · ID $chapter"
+                } catch (_: Exception) {
+                    shareStatus = "Нет подтверждения. При следующем открытии проверим список."
+                } finally {
+                    synchronized(sharing) { sharing.remove(chapter) }
+                }
+            }
+        } catch (_: Exception) {
+            synchronized(sharing) { sharing.remove(chapter) }
+            shareStatus = "Очередь занята. Откройте главу позже."
+        }
+    }
+
+    private fun shareSettings(screen: PreferenceScreen) {
+        screen.addPreference(ListPreference(screen.context).apply {
+            key = "ex_contribute"
+            title = "Автоотправка страниц в ExManga"
+            summary = shareStatus
+            entries = arrayOf<CharSequence>("Отмена", "Разрешаю распространение · включить для выбранного тайтла",
+                "Выключить для выбранного тайтла", "Отключить для всех тайтлов")
+            entryValues = arrayOf<CharSequence>("", "allow", "stop", "clear")
+            setDefaultValue("")
+            setOnPreferenceChangeListener { _, value ->
+                val selected = actions.selectedBook()
+                val scope = shareScope()
+                shareStatus = when {
+                    value == "clear" -> {
+                        val edit = sharePrefs.edit()
+                        sharePrefs.all.keys.filterNot { it.startsWith("sent.") }.forEach { edit.remove(it) }
+                        if (edit.commit()) "Автоотправка отключена" else "Ошибка сохранения"
+                    }
+                    value != "allow" && value != "stop" -> shareStatus
+                    selected == null -> "Сначала выберите тайтл ReManga выше"
+                    scope == null || !enabled -> "Войдите в ExManga и ReManga"
+                    else -> {
+                        val k = "$scope.${selected.first}"
+                        val edit = sharePrefs.edit()
+                        if (value == "allow") edit.putString(k, selected.second) else edit.remove(k)
+                        if (!edit.commit()) "Ошибка сохранения"
+                        else if (value == "allow") "Включено · ${selected.third}" else "Отключено · ${selected.third}"
+                    }
+                }
+                summary = shareStatus
+                false
+            }
+        })
+    }
+
     private val reader = Reader(::re) { account.get(it) }
 
     private fun manga(o: JSONObject) = SManga.create().apply {
@@ -244,7 +336,7 @@ class ExManga : HttpSource(), ConfigurableSource {
             if (it.external) signedEx else it.paywall == null
         }
         if (fetchDetails) {
-            if (data != null && loginError == null) actions.remember(data.optLong("id"), info.title, raw, identity)
+            if (data != null && loginError == null) actions.remember(data.optLong("id"), info.title, raw, identity, data.text("dir"))
             val original = if (loginError != null) "Откройте WebView, войдите на ReManga и нажмите ⋯ → Обновить."
                 else info.description
             val showBuy = !hide && prefs.getBoolean("buy_links", true)
@@ -319,8 +411,11 @@ class ExManga : HttpSource(), ConfigurableSource {
         val checkRe = prefs.getBoolean("check_purchase", true) && !onlyEx
         val owner = if (autoRead) remanga.cacheIdentity() else null
         var official: Long? = null
+        val scope = if (enabled && dir != null && account.hasSession) shareScope() else null
         val urls = reader.pages(id, enabled, exId, checkRe, prefs.getBoolean("buy_links", true),
-            matched = exId != null && !onlyEx, dir = dir) { official = it }
+            matched = exId != null && !onlyEx, dir = dir, loaded = { data ->
+                if (scope != null && dir != null) offerChapter(dir, id, data, scope)
+            }) { official = it }
         val marker = if (owner != null && owner == remanga.cacheIdentity() && autoRead)
             official?.let { grant(it, owner) }.orEmpty() else ""
         urls.mapIndexed { i,url -> Page(i, if (i == 0) marker else "", url) }
@@ -376,6 +471,7 @@ class ExManga : HttpSource(), ConfigurableSource {
             toggle("re_marks", "Отметки ReManga", "Прочитанные главы и закладка сайта в карточке. Обновите тайтл.")
             toggle("re_auto_read", "Автоотметка на ReManga", "Только в сборке Kuchie с поддержкой дочитывания. Только онлайн-главы с ReManga.", false)
             actions.settings(screen)
+            shareSettings(screen)
             refreshLogin = { refreshEx(); refreshRe() }
         }
         screen.addPreference(ListPreference(ctx).apply {

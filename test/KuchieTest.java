@@ -164,6 +164,7 @@ class KuchieTest {
         System.out.println("Kuchie restart test passed " + phase);
     }
 
+    private static volatile int contributions;
     private static int writes, forms, sections, previews;
 
     private static JsonNode choose(String apk, JsonNode settings, String key, int index) throws Exception {
@@ -225,6 +226,17 @@ class KuchieTest {
         if (!result.toString().contains("/manga/demo")) throw new AssertionError(result);
         if (forms != 1 || sections != 1 || previews != 1) throw new AssertionError("Repeated catalog requests");
         var selected = choose(apk, invoke(apk, SETTINGS), "re_title", 1);
+        String paid = """
+            {"method":"getPageList","chapterData":{"url":"/manga/demo/789","name":"Member"}}
+            """;
+        if (contributions != 0) throw new AssertionError("Unexpected upload");
+        choose(apk, selected, "ex_contribute", 1);
+        invoke(apk, paid);
+        invoke(apk, paid);
+        for (int i=0; i<100 && contributions==0; i++) Thread.sleep(25);
+        if (contributions != 1) throw new AssertionError("Expected one upload: " +
+            pref(invoke(apk, SETTINGS),"ex_contribute"));
+        choose(apk, invoke(apk, SETTINGS), "ex_contribute", 3);
         var pending = choose(apk, selected, "re_shelf", 1);
         if (writes != 0 || !pending.toString().contains("Подтвердить")) throw new AssertionError("Preview");
         choose(apk, pending, "re_send", 1);
@@ -539,6 +551,20 @@ class KuchieTest {
             String path = request.url().encodedPath();
             boolean member = "Bearer demo+browser".equals(auth);
             boolean expired = "Bearer expired".equals(auth);
+            if ("PUT".equals(request.method()) && "/api/chapter".equals(path)) {
+                if (!"exmanga.org".equals(request.url().host()) || !"Bearer fixture-session".equals(auth)
+                    || request.header("Cookie") != null) throw new AssertionError("Unexpected credentials");
+                var buf = new okio.Buffer();
+                request.body().writeTo(buf);
+                String payload = buf.readUtf8();
+                var chapter = json.readTree(payload).path("content");
+                if (chapter.path("id").asLong()!=789 || chapter.path("title").asLong()!=91 ||
+                    !chapter.at("/pages/0/0/link").asText().equals("https://img.reimg.org/member.jpg") ||
+                    payload.contains("sensitive")) throw new AssertionError("Invalid content");
+                contributions++;
+                return new Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
+                    .code(200).message("mock").body(ResponseBody.create("{\"success\":true}",MediaType.get("application/json"))).build();
+            }
             if (!request.method().equals("GET")) {
                 if (!member || !"api.remanga.org".equals(request.url().host()) || !request.method().equals("POST")
                     || request.header("Cookie") != null) throw new AssertionError("Unexpected write");
@@ -652,7 +678,7 @@ class KuchieTest {
             } else if (path.equals("/api/v2/titles/chapters/789/")) {
                 if (!member) throw new AssertionError("Not signed in for page list");
                 body = """
-                    {"is_paid":true,"is_bought":true,"pages":[[{"link":"https://img.reimg.org/member.jpg"}]]}
+                    {"id":789,"title":91,"is_paid":true,"is_bought":true,"user":"sensitive","pages":[[{"link":"https://img.reimg.org/member.jpg","token":"sensitive"}]]}
                     """;
             } else {
                 body = fixture(request.url());
