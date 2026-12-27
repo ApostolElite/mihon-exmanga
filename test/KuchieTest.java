@@ -164,6 +164,7 @@ class KuchieTest {
         System.out.println("Kuchie restart test passed " + phase);
     }
 
+    private static volatile int attempts;
     private static volatile int contributions;
     private static int writes, forms, sections, previews;
 
@@ -225,18 +226,29 @@ class KuchieTest {
             """);
         if (!result.toString().contains("/manga/demo")) throw new AssertionError(result);
         if (forms != 1 || sections != 1 || previews != 1) throw new AssertionError("Repeated catalog requests");
-        var selected = choose(apk, invoke(apk, SETTINGS), "re_title", 1);
+        String sharing = "ex_share_all_v19";
+        var initial = invoke(apk, SETTINGS);
+        if (initial.toString().contains("ex_contribute") ||
+            pref(initial, sharing).at("/switchPreferenceCompat/value").asBoolean(true))
+            throw new AssertionError("Expected opt-in switch");
         String paid = """
             {"method":"getPageList","chapterData":{"url":"/manga/demo/789","name":"Member"}}
             """;
         if (contributions != 0) throw new AssertionError("Unexpected upload");
-        choose(apk, selected, "ex_contribute", 1);
+        invoke(apk, paid.replace("789","790"));
+        toggle(apk, sharing, true);
+        if (!pref(invoke(apk, SETTINGS), sharing).at("/switchPreferenceCompat/value").asBoolean())
+            throw new AssertionError("Switch did not persist");
         invoke(apk, paid);
         invoke(apk, paid);
         for (int i=0; i<100 && contributions==0; i++) Thread.sleep(25);
         if (contributions != 1) throw new AssertionError("Expected one upload: " +
-            pref(invoke(apk, SETTINGS),"ex_contribute"));
-        choose(apk, invoke(apk, SETTINGS), "ex_contribute", 3);
+            pref(invoke(apk, SETTINGS),sharing));
+        toggle(apk, sharing, false);
+        if (pref(invoke(apk, SETTINGS), sharing).at("/switchPreferenceCompat/value").asBoolean(true))
+            throw new AssertionError("Switch stayed on");
+        invoke(apk, paid.replace("789","790"));
+        var selected = choose(apk, invoke(apk, SETTINGS), "re_title", 1);
         var pending = choose(apk, selected, "re_shelf", 1);
         if (writes != 0 || !pending.toString().contains("Подтвердить")) throw new AssertionError("Preview");
         choose(apk, pending, "re_send", 1);
@@ -554,6 +566,7 @@ class KuchieTest {
             if ("PUT".equals(request.method()) && "/api/chapter".equals(path)) {
                 if (!"exmanga.org".equals(request.url().host()) || !"Bearer fixture-session".equals(auth)
                     || request.header("Cookie") != null) throw new AssertionError("Unexpected credentials");
+                attempts++;
                 var buf = new okio.Buffer();
                 request.body().writeTo(buf);
                 String payload = buf.readUtf8();
@@ -675,11 +688,11 @@ class KuchieTest {
                     {"results":[{"id":789,"chapter":"3","is_paid":true,"is_bought":true},
                                 {"id":123,"chapter":"2.5","is_paid":false,"viewed":true}],"next":null}
                     """ : fixture(request.url());
-            } else if (path.equals("/api/v2/titles/chapters/789/")) {
+            } else if (path.equals("/api/v2/titles/chapters/789/") || path.equals("/api/v2/titles/chapters/790/")) {
                 if (!member) throw new AssertionError("Not signed in for page list");
                 body = """
                     {"id":789,"title":91,"is_paid":true,"is_bought":true,"user":"sensitive","pages":[[{"link":"https://img.reimg.org/member.jpg","token":"sensitive"}]]}
-                    """;
+                    """.replace("789",path.endsWith("/790/") ? "790" : "789");
             } else {
                 body = fixture(request.url());
             }
@@ -763,6 +776,7 @@ class KuchieTest {
         invoke(apk, read);
         if (authenticated) throw new AssertionError("Session survived logout");
         signIn(apk);
+        if (attempts != 1 || contributions != 1) throw new AssertionError("Unexpected upload count: " + attempts);
         System.out.println("Kuchie APK tests passed");
     }
 }

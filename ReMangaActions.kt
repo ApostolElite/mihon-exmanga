@@ -74,7 +74,6 @@ internal class ReMangaActions(private val client: ReMangaClient, private val inv
         return Pending(SiteChange.Read(rows.map { it.id }), "Прочитано (${rows.size}) · $preview")
     }
 
-    @Synchronized fun selectedBook(): Triple<Long,String,String>? { session(); return selected?.takeIf { it.dir.isNotBlank() }?.let { Triple(it.id,it.dir,it.title) } }
 
     @Synchronized fun settings(screen: PreferenceScreen) {
         session()
