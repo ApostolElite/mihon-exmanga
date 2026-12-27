@@ -1,0 +1,44 @@
+name: Sign ExManga
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['AndroidManifest.xml']
+
+permissions:
+  contents: read
+
+jobs:
+  sign:
+    if: github.repository == 'ApostolElite/mihon-exmanga' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: repo
+          path: catalog
+          persist-credentials: false
+          sparse-checkout: /kuchie/repo.json
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - run: python3 build.py
+      - name: Sign and verify ExManga
+        env:
+          EXMANGA_SIGNING_ZIP_B64: ${{ secrets.EXMANGA_SIGNING_ZIP_B64 }}
+        run: python3 tools/sign_release.py catalog/kuchie/repo.json
+      - name: Test signed APK on Kuchie v17 and v18
+        run: |
+          python3 test/kuchie.py build/ExManga.apk
+          python3 test/kuchie_v18.py build/ExManga.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ExManga-signed-${{ github.run_number }}
+          path: build/ExManga.apk
+          if-no-files-found: error

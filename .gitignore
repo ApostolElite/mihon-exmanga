@@ -11,3 +11,7 @@ build/
 *.iml
 local.properties
 __pycache__/
+
+ExManga-private-signing.zip
+KEY_PASS.txt
+signpass
