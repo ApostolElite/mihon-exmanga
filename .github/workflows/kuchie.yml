@@ -5,10 +5,10 @@ on:
   workflow_dispatch:
     inputs:
       runner:
-        description: macOS 15 build host
+        description: macOS build host
         type: choice
-        default: macos-15
-        options: [macos-15, macos-15-intel]
+        default: auto
+        options: [auto, xcode-27, macos-15, macos-15-intel, macos-26, macos-26-intel]
   push:
     branches: [main]
     paths: ['kuchie/*.patch', 'kuchie/*.diff', 'kuchie/*.py', 'kuchie/*.sh', 'kuchie/*.dart', '.github/workflows/kuchie.yml']
@@ -62,26 +62,10 @@ jobs:
           flutter=$(jq -er .flutter .fvmrc)
           [[ "$flutter" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           echo "flutter=$flutter" >> "$GITHUB_OUTPUT"
-      - uses: subosito/flutter-action@v2
-        if: steps.plan.outputs.build == 'true'
-        with:
-          channel: stable
-          flutter-version: ${{ steps.verify.outputs.flutter }}
-          cache: true
-      - name: Test ReManga screens and badge gestures before allocating macOS
-        if: steps.plan.outputs.build == 'true'
-        working-directory: app
-        run: |
-          git apply ../extension/kuchie/sync_fix.diff
-          tool/bootstrap
-          dart tool/check_shelves.dart
-          flutter test --no-pub --reporter expanded test/remanga_ui_test.dart test/src/features/settings/library_badges_page_test.dart test/src/features/browse_center/presentation/extension_store/extension_store_screen_ios_test.dart
-  build:
+  test:
     needs: check
     if: needs.check.outputs.build == 'true'
-    # Select a different host pool with [intel] when ARM hosts are unavailable.
-    runs-on: ${{ inputs.runner || ((github.event_name == 'schedule' || contains(github.event.head_commit.message, '[intel]')) && 'macos-15-intel') || 'macos-15' }}
-    timeout-minutes: 60
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout extension
         uses: actions/checkout@v4
@@ -102,71 +86,69 @@ jobs:
           git apply ../extension/kuchie/progress.diff
           git apply ../extension/kuchie/shelf_badges.diff
           git apply ../extension/kuchie/sync_fix.diff
-      - uses: maxim-lobanov/setup-xcode@v1
-        with:
-          xcode-version: latest-stable
-      - run: xcodebuild -version
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
           flutter-version: ${{ needs.check.outputs.flutter }}
           cache: true
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '21'
-      - name: Cache iOS runtime archives
-        uses: actions/cache@v4
-        with:
-          path: app/ios/MihonRuntime/.archives
-          key: kuchie-ios-runtime-${{ hashFiles('app/ios/MihonRuntime/prepare.sh', 'app/ios/MihonRuntime/fetch_server.sh') }}
-      - name: Cache Swift dependencies
-        uses: actions/cache@v4
-        with:
-          path: ~/Library/Caches/org.swift.swiftpm
-          key: swiftpm-${{ runner.arch }}-${{ hashFiles('app/pubspec.lock', 'app/ios/**/Package.resolved') }}
-      - name: Generate Dart code and test read completion
+      - name: Test ReManga screens and badge gestures
         working-directory: app
         run: |
           tool/bootstrap
-          dart tool/check_remanga.dart
           dart tool/check_shelves.dart
-      - name: Verify archives and prepare runtime
-        working-directory: app
-        run: ios/MihonRuntime/prepare.sh
-      - name: Build unsigned iPhone app
-        working-directory: app
+          flutter test --no-pub --reporter expanded test/remanga_ui_test.dart test/src/features/settings/library_badges_page_test.dart test/src/features/browse_center/presentation/extension_store/extension_store_screen_ios_test.dart
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 95
+    permissions:
+      contents: read
+      actions: write
+    outputs:
+      winner: ${{ steps.pick.outputs.winner }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: kuchie
+      - name: Select first available macOS worker
+        id: pick
         env:
+          HOST: ${{ inputs.runner || (contains(github.event.head_commit.message, '[intel]') && 'macos-15-intel') || 'auto' }}
+          UPSTREAM: ${{ needs.check.outputs.sha }}
+          SDK: ${{ needs.check.outputs.flutter }}
           VERSION: ${{ needs.check.outputs.version }}
           NUMBER: ${{ needs.check.outputs.number }}
-        run: bash ../extension/kuchie/build.sh "$VERSION" "$NUMBER"
-      - name: Check runtime and package IPA
-        working-directory: app
-        run: |
-          tool/embed_entitlements
-          test -f build/ios/iphoneos/Runner.app/Frameworks/OpenJDKRuntime.framework/OpenJDKRuntime
-          test -f build/ios/iphoneos/Runner.app/KuchieMihonRuntime/KuchieExtensionRuntime.jar
-          mkdir Payload
-          cp -R build/ios/iphoneos/Runner.app Payload/Kuchie.app
-          zip -qry Kuchie-ReManga.ipa Payload
-          unzip -tq Kuchie-ReManga.ipa
-          shasum -a 256 Kuchie-ReManga.ipa > Kuchie-ReManga.ipa.sha256
+        run: python3 kuchie/queue_runner.py select
       - uses: actions/upload-artifact@v4
         with:
-          name: Kuchie-ReManga-unsigned-${{ github.run_number }}
-          path: app/Kuchie-ReManga.ipa*
-          compression-level: 0
+          name: grant-${{ steps.pick.outputs.winner }}
+          path: winner.txt
+          retention-days: 1
           if-no-files-found: error
+      - name: Wait for IPA and stop on failed tests
+        env:
+          WINNER: ${{ steps.pick.outputs.winner }}
+        run: python3 kuchie/queue_runner.py monitor
+      - name: Cancel outstanding workers
+        if: failure() || cancelled()
+        run: python3 kuchie/queue_runner.py cleanup
   release:
-    needs: [check, build]
+    needs: [check, test, build]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: read
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: Kuchie-ReManga-unsigned-${{ github.run_number }}
+          name: Kuchie-ReManga-unsigned-${{ needs.check.outputs.number }}
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.build.outputs.winner }}
       - name: Publish versioned build
         env:
           GH_TOKEN: ${{ github.token }}
