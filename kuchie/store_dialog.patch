@@ -1,0 +1,159 @@
+diff --git a/lib/src/features/browse_center/presentation/extension_store/extension_store_screen.dart b/lib/src/features/browse_center/presentation/extension_store/extension_store_screen.dart
+index f312311..498c478 100644
+--- a/lib/src/features/browse_center/presentation/extension_store/extension_store_screen.dart
++++ b/lib/src/features/browse_center/presentation/extension_store/extension_store_screen.dart
+@@ -88,26 +88,33 @@ class ExtensionStoreScreen extends ConsumerWidget {
+       }
+     }
+ 
+-    void askRemove(ExtensionStore store) => showDialog(
+-      context: context,
+-      builder: (_) => AdaptiveAppAlert(
+-        title: Text(context.l10n.removeExtensionStore),
+-        content: Text(
+-          context.l10n.removeExtensionStoreBody(store.name, store.indexUrl),
+-        ),
+-        actions: [
+-          const PopButton(),
+-          ElevatedButton(
+-            onPressed: () {
+-              Navigator.pop(context);
+-              removeStore(store);
+-            },
+-            child: Text(context.l10n.ok),
++    Future<void> askRemove(ExtensionStore store) async {
++      final confirmed = await showDialog<bool>(
++        context: context,
++        builder: (dialogContext) => AdaptiveAppAlert(
++          title: Text(l10n.removeExtensionStore),
++          content: Text(
++            l10n.removeExtensionStoreBody(store.name, store.indexUrl),
+           ),
+-        ],
+-      ),
+-      animationStyle: context.motionStyle,
+-    );
++          actions: [
++            const PopButton(),
++            ElevatedButton(
++              onPressed: () {
++                if (!dialogContext.mounted ||
++                    ModalRoute.of(dialogContext)?.isCurrent != true) {
++                  return;
++                }
++                Navigator.of(dialogContext).pop(true);
++              },
++              child: Text(l10n.ok),
++            ),
++          ],
++        ),
++        animationStyle: context.motionStyle,
++      );
++      if (!context.mounted || confirmed != true) return;
++      await removeStore(store);
++    }
+ 
+     final ios = settingsUseIOSGroups(context);
+     // iOS Settings: the old list in one group, each store a row with its
+diff --git a/test/src/features/browse_center/presentation/extension_store/extension_store_screen_ios_test.dart b/test/src/features/browse_center/presentation/extension_store/extension_store_screen_ios_test.dart
+index 1a7d8ca..557f3ea 100644
+--- a/test/src/features/browse_center/presentation/extension_store/extension_store_screen_ios_test.dart
++++ b/test/src/features/browse_center/presentation/extension_store/extension_store_screen_ios_test.dart
+@@ -10,6 +10,15 @@ import 'package:material_ui/material_ui.dart';
+ 
+ import '../../../../../helpers/legacy_account_access.dart';
+ 
++class _StoreRepo extends Fake implements ExtensionStoreRepository {
++  final removed = <String>[];
++
++  @override
++  Future<void> removeStore(String indexUrl) async {
++    removed.add(indexUrl);
++  }
++}
++
+ /// Extension stores in the iOS Settings style: the old list (a row per
+ /// store, small buttons under its name) in one group, the same actions.
+ void main() {
+@@ -27,13 +36,19 @@ void main() {
+     ),
+   ];
+ 
++  late _StoreRepo repo;
++  late ValueNotifier<bool> visible;
+   Future<void> pump(WidgetTester tester) async {
++    repo = _StoreRepo();
++    visible = ValueNotifier(true);
++    addTearDown(visible.dispose);
+     tester.view.physicalSize = const Size(800, 1600);
+     tester.view.devicePixelRatio = 1;
+     addTearDown(tester.view.reset);
+     await tester.pumpWidget(
+       ProviderScope(
+         overrides: [
++          extensionStoreRepositoryProvider.overrideWithValue(repo),
+           settledAccountAccessProvider.overrideWithValue(legacyAccountAccess),
+           extensionStoreListProvider.overrideWith(
+             (ref) async => (stores: stores, totalCount: stores.length),
+@@ -43,7 +58,11 @@ void main() {
+           theme: ThemeData(platform: TargetPlatform.iOS),
+           localizationsDelegates: AppLocalizations.localizationsDelegates,
+           supportedLocales: AppLocalizations.supportedLocales,
+-          home: const ExtensionStoreScreen(),
++          home: ValueListenableBuilder<bool>(
++            valueListenable: visible,
++            builder: (_, show, _) =>
++                show ? const ExtensionStoreScreen() : const SizedBox.shrink(),
++          ),
+         ),
+       ),
+     );
+@@ -82,4 +101,48 @@ void main() {
+     expect(find.textContaining('Store B'), findsWidgets);
+     expect(find.byType(ElevatedButton), findsOneWidget);
+   });
++
++  Future<void> openRemove(WidgetTester tester) async {
++    await pump(tester);
++    await tester.tap(
++      find.byKey(ValueKey('extension-store-remove-${stores[1].indexUrl}')),
++    );
++    await tester.pumpAndSettle();
++  }
++
++  testWidgets('Confirm twice removes only the requested store once', (
++    tester,
++  ) async {
++    await openRemove(tester);
++    final confirm = tester
++        .widget<ElevatedButton>(find.byType(ElevatedButton))
++        .onPressed!;
++    confirm();
++    confirm();
++    await tester.pumpAndSettle();
++    expect(tester.takeException(), isNull);
++    expect(repo.removed, [stores[1].indexUrl]);
++    expect(find.byType(ExtensionStoreScreen), findsOneWidget);
++    expect(find.byType(ElevatedButton), findsNothing);
++  });
++
++  testWidgets('Dismiss keeps the store', (tester) async {
++    await openRemove(tester);
++    await tester.tapAt(const Offset(5, 5));
++    await tester.pumpAndSettle();
++    expect(find.byType(ElevatedButton), findsNothing);
++    expect(repo.removed, isEmpty);
++  });
++
++  testWidgets('Root dialog survives disposal of store screen', (tester) async {
++    await openRemove(tester);
++    visible.value = false;
++    await tester.pumpAndSettle();
++    expect(find.byType(ExtensionStoreScreen), findsNothing);
++    await tester.tap(find.byType(ElevatedButton));
++    await tester.pumpAndSettle();
++    expect(tester.takeException(), isNull);
++    expect(find.byType(ElevatedButton), findsNothing);
++    expect(repo.removed, isEmpty);
++  });
+ }

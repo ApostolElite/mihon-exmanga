@@ -75,7 +75,7 @@ jobs:
           git apply ../extension/kuchie/sync_fix.diff
           tool/bootstrap
           dart tool/check_shelves.dart
-          flutter test --no-pub --reporter expanded test/remanga_ui_test.dart test/src/features/settings/library_badges_page_test.dart
+          flutter test --no-pub --reporter expanded test/remanga_ui_test.dart test/src/features/settings/library_badges_page_test.dart test/src/features/browse_center/presentation/extension_store/extension_store_screen_ios_test.dart
   build:
     needs: check
     if: needs.check.outputs.build == 'true'
